@@ -1,7 +1,11 @@
 use anyhow::Result;
 use opentelemetry::{global, trace::TracerProvider as _};
-use opentelemetry_sdk::{Resource, metrics::SdkMeterProvider, trace::SdkTracerProvider};
+use opentelemetry_sdk::{Resource, metrics::{PeriodicReader, SdkMeterProvider}, trace::SdkTracerProvider};
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
+
+/// How often the daemon exports its metrics: each second, so the sink's
+/// transfer rates are per second (dsn~xlb-connection-transfer-metrics~1).
+const METRIC_EXPORT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
 pub struct Telemetry {
     traces: Option<SdkTracerProvider>,
@@ -27,7 +31,8 @@ pub fn init(daemon: bool) -> Result<Telemetry> {
     } else { None };
     let metrics = if enabled {
         let exporter = opentelemetry_otlp::MetricExporter::builder().with_http().build()?;
-        let provider = SdkMeterProvider::builder().with_resource(resource).with_periodic_exporter(exporter).build();
+        let reader = PeriodicReader::builder(exporter).with_interval(METRIC_EXPORT_INTERVAL).build();
+        let provider = SdkMeterProvider::builder().with_resource(resource).with_reader(reader).build();
         global::set_meter_provider(provider.clone());
         Some(provider)
     } else { None };
