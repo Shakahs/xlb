@@ -15,33 +15,33 @@ rust_library(
     visibility = ["//visibility:public"],
     deps = [
         "//vendor/xlb/crates/xlb-core:xlb_core",
-        "@scheduler_crates//:backon",
-        "@scheduler_crates//:blake3",
-        "@scheduler_crates//:bytes",
-        "@scheduler_crates//:dashmap",
-        "@scheduler_crates//:foyer",
-        "@scheduler_crates//:futures",
-        "@scheduler_crates//:http",
-        "@scheduler_crates//:iroh",
-        "@scheduler_crates//:libc",
-        "@scheduler_crates//:noq-proto-1.5.0",
-        "@scheduler_crates//:opendal",
-        "@scheduler_crates//:opendal-http-transport-reqwest",
-        "@scheduler_crates//:opentelemetry",
-        "@scheduler_crates//:p2panda-core",
-        "@scheduler_crates//:p2panda-net",
-        "@scheduler_crates//:p2panda-store",
-        "@scheduler_crates//:p2panda-sync",
-        "@scheduler_crates//:ractor",
-        "@scheduler_crates//:rand",
-        "@scheduler_crates//:reqwest",
-        "@scheduler_crates//:rust-fsm",
-        "@scheduler_crates//:serde",
-        "@scheduler_crates//:thiserror",
-        "@scheduler_crates//:tokio",
-        "@scheduler_crates//:tokio-util",
-        "@scheduler_crates//:tower",
-        "@scheduler_crates//:tracing",
+        "@imgcloud_crates//:backon",
+        "@imgcloud_crates//:blake3",
+        "@imgcloud_crates//:bytes",
+        "@imgcloud_crates//:dashmap",
+        "@imgcloud_crates//:foyer",
+        "@imgcloud_crates//:futures",
+        "@imgcloud_crates//:http",
+        "@imgcloud_crates//:iroh",
+        "@imgcloud_crates//:libc",
+        "@imgcloud_crates//:noq-proto-1.5.0",
+        "@imgcloud_crates//:opendal",
+        "@imgcloud_crates//:opendal-http-transport-reqwest",
+        "@imgcloud_crates//:opentelemetry",
+        "@imgcloud_crates//:p2panda-core",
+        "@imgcloud_crates//:p2panda-net",
+        "@imgcloud_crates//:p2panda-store",
+        "@imgcloud_crates//:p2panda-sync",
+        "@imgcloud_crates//:ractor",
+        "@imgcloud_crates//:rand",
+        "@imgcloud_crates//:reqwest",
+        "@imgcloud_crates//:rust-fsm",
+        "@imgcloud_crates//:serde",
+        "@imgcloud_crates//:thiserror",
+        "@imgcloud_crates//:tokio",
+        "@imgcloud_crates//:tokio-util",
+        "@imgcloud_crates//:tower",
+        "@imgcloud_crates//:tracing",
     ],
 )
 
@@ -55,9 +55,9 @@ rust_test(
     edition = "2021",
     env = GARAGE_ENV,
     deps = [
-        "@scheduler_crates//:opentelemetry_sdk",
-        "@scheduler_crates//:tempfile",
-        "@scheduler_crates//:tracing-subscriber",
+        "@imgcloud_crates//:opentelemetry_sdk",
+        "@imgcloud_crates//:tempfile",
+        "@imgcloud_crates//:tracing-subscriber",
     ],
 )
 
@@ -72,7 +72,7 @@ rust_test(
     exec_properties = {"test.workload-isolation-type": "firecracker", "test.network-enable-ipv6": "true", "test.EstimatedMemory": "8GB", "test.EstimatedCPU": "8"},
     size = "large",
     tags = ["manual", "cpu:8"],
-    deps = ["@scheduler_crates//:opentelemetry_sdk", "@scheduler_crates//:tempfile", "@scheduler_crates//:tracing-subscriber"],
+    deps = ["@imgcloud_crates//:opentelemetry_sdk", "@imgcloud_crates//:tempfile", "@imgcloud_crates//:tracing-subscriber"],
 )
 
 rust_test(
@@ -86,7 +86,7 @@ rust_test(
     exec_properties = {"test.workload-isolation-type": "firecracker", "test.network-enable-ipv6": "true", "test.EstimatedMemory": "8GB", "test.EstimatedCPU": "8"},
     size = "large",
     tags = ["manual", "cpu:8"],
-    deps = ["@scheduler_crates//:opentelemetry_sdk", "@scheduler_crates//:tempfile", "@scheduler_crates//:tracing-subscriber"],
+    deps = ["@imgcloud_crates//:opentelemetry_sdk", "@imgcloud_crates//:tempfile", "@imgcloud_crates//:tracing-subscriber"],
 )
 
 rust_test(
@@ -97,7 +97,7 @@ rust_test(
     data = GARAGE_DATA,
     env = GARAGE_ENV,
     edition = "2021",
-    deps = ["@scheduler_crates//:opentelemetry_sdk", "@scheduler_crates//:tempfile", "@scheduler_crates//:tracing-subscriber"],
+    deps = ["@imgcloud_crates//:opentelemetry_sdk", "@imgcloud_crates//:tempfile", "@imgcloud_crates//:tracing-subscriber"],
 )
 
 rust_test(
@@ -108,7 +108,7 @@ rust_test(
     data = GARAGE_DATA,
     env = GARAGE_ENV,
     edition = "2021",
-    deps = ["@scheduler_crates//:opentelemetry_sdk", "@scheduler_crates//:tempfile", "@scheduler_crates//:tracing-subscriber"],
+    deps = ["@imgcloud_crates//:opentelemetry_sdk", "@imgcloud_crates//:tempfile", "@imgcloud_crates//:tracing-subscriber"],
 )
 
 # Each CAS memory budget test reads its own process's resident memory, so it
@@ -124,7 +124,7 @@ rust_test(
     exec_properties = {"test.EstimatedMemory": "8GB", "test.EstimatedCPU": "8"},
     size = "large",
     tags = ["cpu:8"],
-    deps = ["@scheduler_crates//:opentelemetry_sdk", "@scheduler_crates//:tempfile", "@scheduler_crates//:tracing-subscriber"],
+    deps = ["@imgcloud_crates//:opentelemetry_sdk", "@imgcloud_crates//:tempfile", "@imgcloud_crates//:tracing-subscriber"],
 )
 
 rust_test(
@@ -138,7 +138,7 @@ rust_test(
     exec_properties = {"test.workload-isolation-type": "firecracker", "test.EstimatedMemory": "8GB", "test.EstimatedCPU": "8"},
     size = "large",
     tags = ["cpu:8"],
-    deps = ["@scheduler_crates//:opentelemetry_sdk", "@scheduler_crates//:tempfile", "@scheduler_crates//:tracing-subscriber"],
+    deps = ["@imgcloud_crates//:opentelemetry_sdk", "@imgcloud_crates//:tempfile", "@imgcloud_crates//:tracing-subscriber"],
 )
 
 filegroup(name = "traced_sources", srcs = glob(["src/**/*.rs", "tests/**/*.rs"], allow_empty = True), visibility = ["//doc:__pkg__"])

@@ -10,9 +10,9 @@ rust_library(
     visibility = ["//visibility:public"],
     deps = [
         "//vendor/xlb/crates/xlb-core:xlb_core",
-        "@scheduler_crates//:serde",
-        "@scheduler_crates//:serde_json",
-        "@scheduler_crates//:tokio",
+        "@imgcloud_crates//:serde",
+        "@imgcloud_crates//:serde_json",
+        "@imgcloud_crates//:tokio",
     ],
 )
 

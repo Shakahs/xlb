@@ -8,10 +8,10 @@ rust_library(
     edition = "2021",
     visibility = ["//visibility:public"],
     deps = [
-        "@scheduler_crates//:blake3",
-        "@scheduler_crates//:hex",
-        "@scheduler_crates//:serde",
-        "@scheduler_crates//:thiserror",
+        "@imgcloud_crates//:blake3",
+        "@imgcloud_crates//:hex",
+        "@imgcloud_crates//:serde",
+        "@imgcloud_crates//:thiserror",
     ],
 )
 
