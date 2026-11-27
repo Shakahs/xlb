@@ -45,6 +45,8 @@ pub async fn run(config_path: &str, socket_flag: Option<&str>) -> Result<()> {
         event_tx.clone(),
         cfg.node.metrics_path.as_deref(),
     )?);
+    let rate_metrics = Arc::clone(&metrics);
+    let _rate_reporter = AbortOnDropHandle::new(tokio::spawn(async move { rate_metrics.log_transfer_rates().await }));
 
     let concurrency = cfg.node.chunk_concurrency.get();
     let chunk_limit = xlb::ChunkAdmission::new(concurrency);

@@ -25,12 +25,13 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::broadcast;
 use opentelemetry::{global, KeyValue, metrics::{Counter, Histogram}};
-use xlb::{FetchObserver, FetchReport};
+use xlb::{FetchObserver, FetchReport, FetchTier};
 
 use xlb_client::{ClassTotals, FetchMetric, NodeEvent};
 
@@ -39,6 +40,57 @@ use xlb_client::{ClassTotals, FetchMetric, NodeEvent};
 /// Bounded on purpose: this is a live-inspection tail, not storage. The
 /// durable record is the NDJSON file; anything that needs history reads that.
 const RECENT_CAP: usize = 256;
+
+/// How often the transfer rate record is logged.
+const RATE_LOG_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Bytes completed fetches moved since the rate log last took them, by source.
+#[derive(Default)]
+struct TransferCounters {
+    s3_bytes: AtomicU64,
+    peer_bytes: AtomicU64,
+    disk_bytes: AtomicU64,
+}
+
+/// The bytes one rate interval moved, by source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TransferTotals {
+    s3_bytes: u64,
+    peer_bytes: u64,
+    disk_bytes: u64,
+}
+
+impl TransferCounters {
+    /// Adds a fetch's bytes: those it fetched from S3 and from peers, and
+    /// those a cache read served from disk.
+    fn record(&self, report: &FetchReport) {
+        self.s3_bytes.fetch_add(report.origin_bytes, Ordering::Relaxed);
+        self.peer_bytes.fetch_add(report.peer_bytes, Ordering::Relaxed);
+        if report.tier == Some(FetchTier::Cache) {
+            self.disk_bytes.fetch_add(report.bytes_served, Ordering::Relaxed);
+        }
+    }
+
+    /// The bytes recorded since the last call, which it resets.
+    fn take(&self) -> TransferTotals {
+        TransferTotals {
+            s3_bytes: self.s3_bytes.swap(0, Ordering::Relaxed),
+            peer_bytes: self.peer_bytes.swap(0, Ordering::Relaxed),
+            disk_bytes: self.disk_bytes.swap(0, Ordering::Relaxed),
+        }
+    }
+}
+
+impl TransferTotals {
+    fn is_idle(&self) -> bool {
+        self.s3_bytes == 0 && self.peer_bytes == 0 && self.disk_bytes == 0
+    }
+}
+
+/// `bytes` moved over `elapsed`, per second.
+fn bytes_per_second(bytes: u64, elapsed: Duration) -> u64 {
+    (bytes as f64 / elapsed.as_secs_f64().max(f64::EPSILON)) as u64
+}
 
 /// Everything the emitter needs that a [`FetchReport`] does not carry: who is
 /// reporting, and where to put it.
@@ -57,6 +109,8 @@ pub struct MetricsSink {
     /// [`FetchObserver`] and must not await; every critical section here is a
     /// push and a couple of adds.
     recent: Arc<Mutex<Recent>>,
+    /// The bytes the next transfer rate record reports.
+    transfers: Arc<TransferCounters>,
     fetches: Counter<u64>,
     bytes: Counter<u64>,
     duration: Histogram<f64>,
@@ -117,6 +171,7 @@ impl MetricsSink {
             event_tx,
             file,
             recent: Arc::new(Mutex::new(Recent::default())),
+            transfers: Arc::default(),
             fetches: global::meter("imgcloud.xlb").u64_counter("xlb.fetches").build(),
             bytes: global::meter("imgcloud.xlb").u64_counter("xlb.fetch.bytes").with_unit("By").build(),
             duration: global::meter("imgcloud.xlb").f64_histogram("xlb.fetch.duration").with_unit("s").build(),
@@ -184,8 +239,7 @@ impl MetricsSink {
         self.fetches.add(1, &labels);
         self.bytes.add(metric.bytes_served, &labels);
         self.duration.record(metric.duration_ms as f64 / 1000.0, &labels);
-        tracing::info!(class = %metric.class, blake3 = %metric.blake3, tier = %metric.tier_source, bytes = metric.bytes_served,
-            peer_id = ?metric.peer_id, peer_bytes = metric.peer_bytes, origin_bytes = metric.origin_bytes, duration_ms = metric.duration_ms, "fetch finished");
+        self.transfers.record(report);
 
         // R423-T6: record BEFORE the transports. The in-process tail is what
         // `xlb inspect` and the desktop card read, and it is the only one that
@@ -219,6 +273,29 @@ impl MetricsSink {
         line.push('\n');
         if file.try_send(line).is_err() {
             tracing::warn!("metrics append queue full or closed");
+        }
+    }
+
+    /// Logs, once a second, the bytes per second fetched from S3, fetched from
+    /// peers and read from disk, skipping seconds that moved nothing. Runs
+    /// until its task is dropped.
+    // [impl -> dsn~xlb-swarm-fetch~1]
+    pub async fn log_transfer_rates(&self) {
+        let mut interval = tokio::time::interval(RATE_LOG_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        interval.tick().await;
+        let mut started = Instant::now();
+        loop {
+            interval.tick().await;
+            let elapsed = started.elapsed();
+            started = Instant::now();
+            let totals = self.transfers.take();
+            if totals.is_idle() {
+                continue;
+            }
+            tracing::info!(s3_bytes_per_second = bytes_per_second(totals.s3_bytes, elapsed),
+                peer_bytes_per_second = bytes_per_second(totals.peer_bytes, elapsed),
+                disk_bytes_per_second = bytes_per_second(totals.disk_bytes, elapsed), "transfer rates");
         }
     }
 
