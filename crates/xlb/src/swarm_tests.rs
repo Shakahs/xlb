@@ -13,8 +13,11 @@ use origin_server::{FirstGet, OriginServer, test_data};
 
 const BIND: SocketAddr = SocketAddr::V4(std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 0));
 
+/// A recorded data point: the metric name, its attributes and its value.
+type MetricPoint = (String, std::collections::BTreeMap<String, String>, f64);
+
 #[derive(Clone, Debug, Default)]
-struct MetricCapture(std::sync::Arc<std::sync::Mutex<Vec<(String, std::collections::BTreeMap<String, String>, f64)>>>);
+struct MetricCapture(std::sync::Arc<std::sync::Mutex<Vec<MetricPoint>>>);
 
 impl opentelemetry_sdk::metrics::exporter::PushMetricExporter for MetricCapture {
     async fn export(&self, resource: &opentelemetry_sdk::metrics::data::ResourceMetrics) -> opentelemetry_sdk::error::OTelSdkResult {

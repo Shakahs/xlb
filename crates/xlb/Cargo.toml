@@ -16,7 +16,7 @@ path = "src/lib.rs"
 
 # The supported build is Bazel, against the pinned crate universe of the
 # enclosing repository. These requirements mirror what that universe provides.
-[dependencies]
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 opentelemetry = { version = "=0.32.0", default-features = false, features = ["metrics"] }
 xlb-core = { path = "../xlb-core", version = "0.8.51" }
 backon = "=1.6.0"
@@ -46,7 +46,7 @@ tokio-util = { version = "0.7", features = ["rt"] }
 tower = { version = "0.5", features = ["limit", "util"] }
 tracing = "0.1"
 
-[dev-dependencies]
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 hex = "0.4"
 opentelemetry_sdk = { version = "=0.32.0", default-features = false, features = ["metrics"] }
 sha2 = "0.11"

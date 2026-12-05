@@ -37,46 +37,6 @@ pub struct RequestStats {
     pub total_peak: usize, pub origin_peak: usize, pub peer_peak: usize,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn sources_share_total_capacity_and_keep_their_own_limits() {
-        let two = NonZeroUsize::new(2).unwrap();
-        let three = NonZeroUsize::new(3).unwrap();
-        let limits = RequestLimits::new(three, two, two).unwrap();
-        let other_class = limits.clone();
-
-        let first_origin = limits.origin().await;
-        let second_origin = other_class.origin().await;
-        let mut extra_origin = Box::pin(limits.origin());
-        assert!(futures::poll!(&mut extra_origin).is_pending());
-
-        let first_peer = limits.peer().await;
-        let stats = limits.stats();
-        assert_eq!((stats.total, stats.origin, stats.peer), (3, 2, 1));
-        assert_eq!((stats.total_peak, stats.origin_peak, stats.peer_peak), (3, 2, 1));
-        let mut second_peer = Box::pin(other_class.peer());
-        assert!(futures::poll!(&mut second_peer).is_pending());
-
-        drop(first_origin);
-        drop(extra_origin);
-        let second_peer = second_peer.await;
-        drop(second_origin);
-        let mut extra_peer = Box::pin(limits.peer());
-        assert!(futures::poll!(&mut extra_peer).is_pending());
-
-        drop(first_peer);
-        let third_peer = extra_peer.await;
-        let origin = other_class.origin().await;
-        drop((second_peer, third_peer, origin));
-        let stats = limits.stats();
-        assert_eq!((stats.total, stats.origin, stats.peer), (0, 0, 0));
-        assert_eq!((stats.total_peak, stats.origin_peak, stats.peer_peak), (3, 2, 2));
-    }
-}
-
 type Admission = fn(()) -> Ready<Result<(), Infallible>>;
 type LimitedAdmission = ConcurrencyLimit<ConcurrencyLimit<ServiceFn<Admission>>>;
 
@@ -140,5 +100,45 @@ impl RequestLimits {
         let metric = self.metric.clone();
         metric.add(1, &[KeyValue::new("source", source_name)]);
         RequestSlot { _admission: admission, counts: self.counts.clone(), source: source_name, metric }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn sources_share_total_capacity_and_keep_their_own_limits() {
+        let two = NonZeroUsize::new(2).unwrap();
+        let three = NonZeroUsize::new(3).unwrap();
+        let limits = RequestLimits::new(three, two, two).unwrap();
+        let other_class = limits.clone();
+
+        let first_origin = limits.origin().await;
+        let second_origin = other_class.origin().await;
+        let mut extra_origin = Box::pin(limits.origin());
+        assert!(futures::poll!(&mut extra_origin).is_pending());
+
+        let first_peer = limits.peer().await;
+        let stats = limits.stats();
+        assert_eq!((stats.total, stats.origin, stats.peer), (3, 2, 1));
+        assert_eq!((stats.total_peak, stats.origin_peak, stats.peer_peak), (3, 2, 1));
+        let mut second_peer = Box::pin(other_class.peer());
+        assert!(futures::poll!(&mut second_peer).is_pending());
+
+        drop(first_origin);
+        drop(extra_origin);
+        let second_peer = second_peer.await;
+        drop(second_origin);
+        let mut extra_peer = Box::pin(limits.peer());
+        assert!(futures::poll!(&mut extra_peer).is_pending());
+
+        drop(first_peer);
+        let third_peer = extra_peer.await;
+        let origin = other_class.origin().await;
+        drop((second_peer, third_peer, origin));
+        let stats = limits.stats();
+        assert_eq!((stats.total, stats.origin, stats.peer), (0, 0, 0));
+        assert_eq!((stats.total_peak, stats.origin_peak, stats.peer_peak), (3, 2, 2));
     }
 }

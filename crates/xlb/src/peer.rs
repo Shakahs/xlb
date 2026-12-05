@@ -78,31 +78,6 @@ impl FailedPeers {
     }
 }
 
-#[cfg(test)]
-mod retry_tests {
-    use super::*;
-
-    // [utest -> dsn~xlb-chunk-discovery~1]
-    #[test]
-    fn three_consecutive_failures_exclude_only_that_holder_for_sixty_seconds() {
-        let failures = FailedPeers::default();
-        let failed = iroh::SecretKey::generate().public();
-        let healthy = iroh::SecretKey::generate().public();
-        let now = Instant::now();
-        failures.insert(failed, now);
-        failures.insert(failed, now);
-        assert!(!failures.contains(&failed, now));
-        failures.success(failed);
-        failures.insert(failed, now);
-        failures.insert(failed, now);
-        assert!(!failures.contains(&failed, now));
-        failures.insert(failed, now);
-        assert!(failures.contains(&failed, now + Duration::from_secs(59)));
-        assert!(!failures.contains(&failed, now + Duration::from_secs(60)));
-        assert!(!failures.contains(&healthy, now));
-    }
-}
-
 /// One member of the peer set: a node this node reads from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerAddr {
@@ -251,5 +226,30 @@ mod tests {
         // Nothing selected yet: wait, then refuse.
         assert_eq!(path_verdict([]), PathVerdict::Unselected);
         assert_eq!(path_verdict([(false, true)]), PathVerdict::Unselected);
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    // [utest -> dsn~xlb-chunk-discovery~1]
+    #[test]
+    fn three_consecutive_failures_exclude_only_that_holder_for_sixty_seconds() {
+        let failures = FailedPeers::default();
+        let failed = iroh::SecretKey::generate().public();
+        let healthy = iroh::SecretKey::generate().public();
+        let now = Instant::now();
+        failures.insert(failed, now);
+        failures.insert(failed, now);
+        assert!(!failures.contains(&failed, now));
+        failures.success(failed);
+        failures.insert(failed, now);
+        failures.insert(failed, now);
+        assert!(!failures.contains(&failed, now));
+        failures.insert(failed, now);
+        assert!(failures.contains(&failed, now + Duration::from_secs(59)));
+        assert!(!failures.contains(&failed, now + Duration::from_secs(60)));
+        assert!(!failures.contains(&healthy, now));
     }
 }

@@ -26,7 +26,7 @@ XLB_DEPS = [
         "@imgcloud_crates//:tokio-util",
         "@imgcloud_crates//:tower",
         "@imgcloud_crates//:tracing",
-        "@imgcloud_crates//:tracing-appender-0.2.5",
+        "@imgcloud_crates//:tracing-appender",
         "@imgcloud_crates//:tracing-opentelemetry",
         "@imgcloud_crates//:tracing-subscriber",
 ]
