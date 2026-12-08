@@ -55,7 +55,7 @@ pub async fn publish_cas_chunk(origin: &Operator, bytes: Bytes) -> Result<BlakeH
     Ok(hash)
 }
 
-// [impl -> dsn~xlb-model-origin~1]
+// [impl -> dsn~xlb-model-origin~3]
 async fn store_cas_object(origin: &Operator, key: String, bytes: Bytes) -> Result<()> {
     let size = bytes.len() as u64;
     let check_object = || async {
