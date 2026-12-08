@@ -63,13 +63,13 @@ pub(crate) fn mount_layer(
 /// hit the cache instead of waiting for one chunk transfer at a time. The
 /// transfers are background transfers, so pending reads go first.
 // [impl -> dsn~xlb-fuse-snapshots~2]
-pub(crate) async fn prefetch_layer(archive: ChunkFile, concurrency: usize) -> Result<()> {
+pub(crate) async fn prefetch_layer(archive: ChunkFile, chunk_window: usize) -> Result<()> {
     let mut ordinals: Vec<u64> = (0..archive.index.chunks.len() as u64).collect();
     ordinals.shuffle(&mut rand::rng());
     let archive = &archive;
     stream::iter(ordinals)
         .map(|ordinal| async move { archive.read_chunk_with(ordinal, TransferPriority::Background).await.map(drop) })
-        .buffer_unordered(concurrency)
+        .buffer_unordered(chunk_window)
         .try_collect()
         .await
 }

@@ -9,7 +9,7 @@ use tokio::time::Instant;
 use xlb_core::{PeerReach, image::IMAGE_CHUNK_BYTES};
 
 use super::*;
-use origin_server::{FirstGet, OriginServer, test_data};
+use origin_server::{OriginServer, test_data};
 
 const BIND: SocketAddr = SocketAddr::V4(std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 0));
 
@@ -56,9 +56,10 @@ impl MetricCapture {
 }
 
 // [itest -> dsn~xlb-connection-transfer-metrics~1]
+// [itest -> dsn~xlb-s3-transfers~1]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "run as the separate s3_telemetry_test Bazel action"]
-async fn s3_metrics_report_active_requests_and_response_rates() {
+async fn s3_metrics_report_active_requests_and_transferred_bytes() {
     let (provider, capture) = metric_provider();
     let directory = tempfile::tempdir().unwrap();
     let body = test_data(64 * 1024);
@@ -66,7 +67,7 @@ async fn s3_metrics_report_active_requests_and_response_rates() {
     let origin = OriginServer::start(hash, body.clone()).await;
     origin.pause(true);
     let mut config = AssetClassConfig::new("metrics", directory.path());
-    config.origin = Some(origin.config(1));
+    config.origin = Some(origin.config());
     let node = AssetClass::register(config).await.unwrap();
     let asset = node.indexed_chunk(hash, body.len() as u64);
     let read = tokio::spawn(async move { asset.read_chunk().await });
@@ -74,12 +75,10 @@ async fn s3_metrics_report_active_requests_and_response_rates() {
         while origin.gets() == 0 { tokio::task::yield_now().await; }
     }).await.unwrap();
     provider.force_flush().unwrap();
-    assert!(capture.has("opendal.http.executing", &[], 1.0), "OpenDAL must expose active S3 HTTP requests");
     assert!(capture.has("xlb.s3.requests.active", &[], 1.0), "S3 requests must remain active through response streaming");
     origin.pause(false);
     assert_eq!(read.await.unwrap().unwrap().as_ref(), body);
     provider.force_flush().unwrap();
-    assert!(capture.has("opendal.http.response.bytes_rate", &[], 1.0), "OpenDAL must report response throughput");
     assert!(capture.has("xlb.transfer.bytes", &[("source", "s3"), ("direction", "download")], body.len() as f64));
     node.shutdown().await.unwrap();
 }
@@ -208,7 +207,7 @@ async fn disabling_peer_sourcing_uses_s3_even_with_a_known_holder() {
         cache_data(&holder, hash, body.clone()).await;
 
         let mut config = AssetClassConfig::new("chunks", directory.path().join("reader"));
-        config.origin = Some(origin.config(1));
+        config.origin = Some(origin.config());
         config.peer = Some(PeerConfig {
             bind_addr: BIND, relay: RelaySetting::Disabled, disable_sourcing: true,
             ..PeerConfig::default()
@@ -232,36 +231,6 @@ async fn disabling_peer_sourcing_uses_s3_even_with_a_known_holder() {
     }).await.expect("an S3-only reader must still serve an indexed chunk");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn chunk_limit_is_shared_across_asset_classes() {
-    let directory = tempfile::tempdir().unwrap();
-    let bodies = [Bytes::from_static(b"first chunk"), Bytes::from_static(b"second chunk")];
-    let entries: Vec<_> = bodies.iter().map(|body| (BlakeHash::hash(body), body.clone())).collect();
-    let origin = OriginServer::start_many(entries.clone()).await;
-    origin.pause(true);
-    let shared = crate::ChunkAdmission::new(1);
-    let mut nodes = Vec::new();
-    for name in ["first", "second"] {
-        let mut config = AssetClassConfig::new(name, directory.path().join(name));
-        config.origin = Some(origin.config(2));
-        config.chunk_limit = Some(shared.clone());
-        nodes.push(AssetClass::register(config).await.unwrap());
-    }
-    let pulls: Vec<_> = nodes.iter().zip(&entries).map(|(node, (hash, body))| {
-        let chunk = node.indexed_chunk(*hash, body.len() as u64);
-        tokio::spawn(async move { chunk.read_chunk().await })
-    }).collect();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while origin.gets() == 0 { tokio::task::yield_now().await; }
-    }).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(origin.gets(), 1, "only one class may download at a time");
-    origin.pause(false);
-    for pull in pulls { assert!(pull.await.unwrap().is_ok()); }
-    assert_eq!(origin.gets(), 2);
-    for node in nodes { node.shutdown().await.unwrap(); }
-}
-
 // [itest -> dsn~xlb-swarm-fetch~1]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_holder_serves_a_completed_chunk_while_the_next_chunk_is_downloading() {
@@ -273,7 +242,7 @@ async fn a_holder_serves_a_completed_chunk_while_the_next_chunk_is_downloading()
         let second = BlakeHash::hash(&tail);
         let origin = OriginServer::start(second, tail.clone()).await;
         let locality = "aws/us-west-2a";
-        let holder = peer_node(&directory.path().join("holder"), locality, PeerReach::Local, Some(origin.config(1))).await;
+        let holder = peer_node(&directory.path().join("holder"), locality, PeerReach::Local, Some(origin.config())).await;
         let reader = peer_node(&directory.path().join("reader"), locality, PeerReach::Local, None).await;
         holder.set_peers(vec![cache_address(&reader).await]);
         reader.set_peers(vec![cache_address(&holder).await]);
@@ -420,7 +389,7 @@ async fn verify_paced_peer_fetch(stall_after_prefix: bool) {
         let digest = BlakeHash::hash(&body);
         let origin = OriginServer::start(digest, body.clone()).await;
         let locality = "aws/us-west-2a";
-        let reader = peer_node(directory.path(), locality, PeerReach::Local, Some(origin.config(2))).await;
+        let reader = peer_node(directory.path(), locality, PeerReach::Local, Some(origin.config())).await;
         let book = p2panda_net::AddressBook::builder().spawn().await.unwrap();
         let holder = fixture_endpoint(book).await;
         let sent_prefix = Arc::new(tokio::sync::Notify::new());
@@ -512,53 +481,6 @@ async fn a_local_holder_refuses_a_direct_request_from_another_zone() {
     }).await.expect("the holder must reject the direct request");
 }
 
-async fn retry_origin_after(first_get: FirstGet) -> OriginServer {
-    let directory = tempfile::tempdir().unwrap();
-    let body = test_data(192 * 1024);
-    let hash = BlakeHash::hash(&body);
-    let origin = OriginServer::start_with(hash, body.clone(), Some(first_get)).await;
-    let mut config = AssetClassConfig::new("chunks", directory.path());
-    config.origin = Some(origin.config(1));
-    let node = AssetClass::register(config).await.unwrap();
-    let asset = node.indexed_chunk(hash, body.len() as u64);
-    assert_eq!(asset.read_chunk().await.unwrap().as_ref(), body);
-    assert_eq!(origin.gets(), 2);
-    assert!(asset.is_cached());
-    node.shutdown().await.unwrap();
-    origin
-}
-
-// [utest -> dsn~xlb-swarm-fetch~1]
-#[tokio::test]
-async fn a_throttled_origin_get_is_retried() {
-    assert_eq!(retry_origin_after(FirstGet::Throttle).await.get_offsets(), [0, 0]);
-}
-
-// [itest -> dsn~xlb-swarm-fetch~1]
-#[tokio::test]
-async fn origin_chunk_gets_reuse_an_http1_connection() {
-    let directory = tempfile::tempdir().unwrap();
-    let chunks = [Bytes::from_static(b"first chunk"), Bytes::from_static(b"second chunk")]
-        .map(|body| (BlakeHash::hash(&body), body));
-    let origin = OriginServer::start_many(chunks.to_vec()).await;
-    let mut config = AssetClassConfig::new("chunks", directory.path());
-    config.origin = Some(origin.config(1));
-    let node = AssetClass::register(config).await.unwrap();
-    for (hash, body) in chunks {
-        assert_eq!(node.indexed_chunk(hash, body.len() as u64).read_chunk().await.unwrap(), body);
-    }
-    assert_eq!(origin.gets(), 2);
-    assert_eq!(origin.connections(), 1);
-    node.shutdown().await.unwrap();
-}
-
-// [utest -> dsn~xlb-swarm-fetch~1]
-#[tokio::test]
-async fn an_interrupted_origin_body_resumes_from_the_received_offset() {
-    const RECEIVED: usize = 64 * 1024;
-    assert_eq!(retry_origin_after(FirstGet::Disconnect(RECEIVED)).await.get_offsets(), [0, RECEIVED]);
-}
-
 // [utest -> dsn~xlb-swarm-fetch~1]
 #[tokio::test]
 async fn fetch_records_count_a_shared_transfer_once_and_cache_reads_by_served_bytes() {
@@ -568,7 +490,7 @@ async fn fetch_records_count_a_shared_transfer_once_and_cache_reads_by_served_by
     let origin = OriginServer::start(hash, body.to_vec()).await;
     let records = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut config = AssetClassConfig::new("chunks", directory.path());
-    config.origin = Some(origin.config(1));
+    config.origin = Some(origin.config());
     let observed = records.clone();
     config.observer = Some(std::sync::Arc::new(move |report: &FetchReport| observed.lock().unwrap().push(report.clone())));
     let node = AssetClass::register(config).await.unwrap();
@@ -595,13 +517,50 @@ async fn a_corrupt_origin_chunk_never_enters_the_cache() {
     let hash = BlakeHash::hash(b"expected");
     let origin = OriginServer::start(hash, b"tampered".to_vec()).await;
     let mut config = AssetClassConfig::new("chunks", directory.path());
-    config.origin = Some(origin.config(1));
+    config.origin = Some(origin.config());
     let node = AssetClass::register(config).await.unwrap();
     let asset = node.indexed_chunk(hash, 8);
     assert!(matches!(asset.read_chunk().await, Err(Error::OriginRejected { .. })));
     assert!(!asset.is_cached());
     assert_eq!(origin.gets(), 1);
     node.shutdown().await.unwrap();
+}
+
+/// Reads one chunk the S3 transfer manager fails permanently and returns the
+/// failure it reports.
+async fn failed_origin_read(origin: &OriginServer, hash: BlakeHash, length: u64) -> Error {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = AssetClassConfig::new("chunks", directory.path());
+    config.origin = Some(origin.config());
+    let node = AssetClass::register(config).await.unwrap();
+    let asset = node.indexed_chunk(hash, length);
+    let failure = asset.read_chunk().await.expect_err("a permanent S3 failure fails the read");
+    assert!(!asset.is_cached());
+    node.shutdown().await.unwrap();
+    failure
+}
+
+// [utest -> dsn~xlb-s3-transfers~1]
+#[tokio::test]
+async fn a_denied_origin_read_reports_the_s3_error_code() {
+    let body = b"a chunk the key may not read";
+    let hash = BlakeHash::hash(body);
+    let origin = OriginServer::start(hash, body.to_vec()).await;
+    origin.deny_reads();
+    let failure = failed_origin_read(&origin, hash, body.len() as u64).await;
+    assert_eq!(failure.failure_kind(), "origin");
+    assert!(failure.to_string().contains("AccessDenied"), "{failure}");
+}
+
+// [utest -> dsn~xlb-s3-transfers~1]
+#[tokio::test]
+async fn a_missing_origin_chunk_reports_the_s3_error_code() {
+    let stored = b"the only stored chunk";
+    let origin = OriginServer::start(BlakeHash::hash(stored), stored.to_vec()).await;
+    let missing = b"a chunk nobody stored";
+    let failure = failed_origin_read(&origin, BlakeHash::hash(missing), missing.len() as u64).await;
+    assert_eq!(failure.failure_kind(), "origin");
+    assert!(failure.to_string().contains("NoSuchKey"), "{failure}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -613,7 +572,7 @@ async fn concurrent_indexed_chunks_use_the_direct_peer_path() {
             .map(|data| (BlakeHash::hash(data), data)).collect();
         let s3 = OriginServer::start(chunks[0].0, chunks[0].1.to_vec()).await;
         let holder = peer_node_with_memory(&directory.path().join("holder"), "aws/us-west-2a", PeerReach::Local, None, 1024).await;
-        let client = peer_node_with_memory(&directory.path().join("client"), "aws/us-west-2a", PeerReach::Local, Some(s3.config(4)), 1024).await;
+        let client = peer_node_with_memory(&directory.path().join("client"), "aws/us-west-2a", PeerReach::Local, Some(s3.config()), 1024).await;
         let holder_id = holder.node_id().unwrap();
         holder.set_peers(vec![cache_address(&client).await]);
         client.set_peers(vec![cache_address(&holder).await]);
@@ -671,14 +630,11 @@ async fn benchmark_chunk_sources(holder_count: usize) {
         (BlakeHash::hash(&body), body)
     }).collect();
     let limit = NonZeroUsize::new(100).unwrap();
-    let limits = || RequestLimits::new(limit, limit, limit).unwrap();
+    let limits = || RequestLimits::new(limit).unwrap();
     let s3 = OriginServer::start_many(chunks.clone()).await;
     let mut config = AssetClassConfig::new("chunks", directory.path().join("s3-client"));
     config.cas_memory_bytes = 1536 << 20;
-    config.origin = Some(s3.config(100));
-    let s3_limits = limits();
-    config.request_limits = Some(s3_limits.clone());
-    config.chunk_limit = Some(crate::ChunkAdmission::new(100));
+    config.origin = Some(s3.config());
     let client = AssetClass::register(config).await.unwrap();
     let started = Instant::now();
     let results: Vec<_> = futures::stream::iter(chunks.iter().map(|(hash, body)| {
@@ -688,7 +644,7 @@ async fn benchmark_chunk_sources(holder_count: usize) {
     let elapsed = started.elapsed();
     let success = results.iter().filter(|(result, report)| result.is_ok() && report.origin_bytes == IMAGE_CHUNK_BYTES as u64).count();
     let stats = client.s3_request_stats().unwrap();
-    println!("S3: {success}/{CHUNKS} chunks, {elapsed:?}, {:.2} Gbit/s, peak {} S3 requests, {} GETs, limits {:?}", (success * IMAGE_CHUNK_BYTES) as f64 * 8.0 / elapsed.as_secs_f64() / 1e9, stats.peak_chunks, s3.gets(), s3_limits.stats());
+    println!("S3: {success}/{CHUNKS} chunks, {elapsed:?}, {:.2} Gbit/s, peak {} S3 requests, {} GETs", (success * IMAGE_CHUNK_BYTES) as f64 * 8.0 / elapsed.as_secs_f64() / 1e9, stats.peak_chunks, s3.gets());
     assert_eq!(success, CHUNKS);
     client.shutdown().await.unwrap();
     drop(client);
@@ -699,7 +655,6 @@ async fn benchmark_chunk_sources(holder_count: usize) {
         let mut config = AssetClassConfig::new("chunks", directory.path().join(path));
         config.cas_memory_bytes = if path.starts_with("holder") { 2560 << 20 } else { 1536 << 20 };
         config.request_limits = Some(peer_limits.clone());
-        config.chunk_limit = Some(crate::ChunkAdmission::new(100));
         config.peer = Some(PeerConfig { bind_addr: BIND, relay: RelaySetting::Disabled, concurrency: limit, ..PeerConfig::default() });
         config
     };
@@ -758,20 +713,20 @@ async fn benchmark_chunk_sources(holder_count: usize) {
 }
 
 /// A node fetching a model working set several times its CAS memory from S3
-/// at production chunk concurrency. Resident memory after each round
-/// settles must stay within the configured CAS memory.
+/// with every chunk read at once. Resident memory after each round
+/// settles must stay within the configured CAS memory, apart from the memory
+/// the S3 transfer manager's pool holds, which the transfer manager manages.
 // [itest -> dsn~xlb-foyer-cas~1]
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "run as the separate origin_cas_memory_budget_test Bazel action"]
 async fn origin_fetches_stay_within_the_cas_memory_budget() {
     use crate::cas_cache::resident_memory;
-    use std::num::NonZeroUsize;
 
     const MEMORY: usize = 256 << 20;
     const BUDGET_OVERHEAD: u64 = 64 << 20;
     const CHUNKS: usize = 128;
     const ROUNDS: usize = 4;
-    const CONCURRENCY: usize = 100;
+    let _ = tracing_subscriber::fmt().with_max_level(tracing::Level::WARN).try_init();
     crate::allocator::map_chunk_buffers().unwrap();
     let directory = tempfile::tempdir().unwrap();
     let mut chunks = Vec::with_capacity(CHUNKS);
@@ -787,12 +742,11 @@ async fn origin_fetches_stay_within_the_cas_memory_budget() {
         }
     }
     let s3 = OriginServer::start_many(chunks).await;
-    let limit = NonZeroUsize::new(CONCURRENCY).unwrap();
     let mut config = AssetClassConfig::new("chunks", directory.path().join("node"));
     config.cas_memory_bytes = MEMORY;
-    config.origin = Some(s3.config(CONCURRENCY));
-    config.request_limits = Some(RequestLimits::new(limit, limit, limit).unwrap());
-    config.chunk_limit = Some(crate::ChunkAdmission::new(CONCURRENCY));
+    config.origin = Some(s3.config());
+    let transfer_memory = crate::TransferMemory::automatic().unwrap();
+    config.transfer_memory = Some(transfer_memory.clone());
     let node = AssetClass::register(config).await.unwrap();
     let baseline = resident_memory::anonymous_bytes();
     for round in 1..=ROUNDS {
@@ -806,16 +760,18 @@ async fn origin_fetches_stay_within_the_cas_memory_budget() {
         }
         node.0.cache.wait_for_storage().await;
         println!(
-            "round {round}: resident growth {} MiB, Foyer memory {} MiB",
+            "round {round}: resident growth {} MiB, Foyer memory {} MiB, transfer pool {} MiB",
             resident_memory::anonymous_bytes().saturating_sub(baseline) >> 20,
             node.0.cache.occupancy().1 >> 20,
+            transfer_memory.committed_bytes() >> 20,
         );
     }
     let usage = node.0.cache.occupancy().1;
-    let settled = resident_memory::anonymous_bytes().saturating_sub(baseline);
+    let pooled = transfer_memory.committed_bytes();
+    let settled = resident_memory::anonymous_bytes().saturating_sub(baseline).saturating_sub(pooled);
     let trimmed = resident_memory::growth_after_trim(baseline);
-    println!("settled growth {} MiB, after malloc_trim {} MiB, Foyer memory {} MiB of {} MiB, {} S3 GETs",
-        settled >> 20, trimmed >> 20, usage >> 20, MEMORY >> 20, s3.gets());
+    println!("settled growth {} MiB beside a {} MiB transfer pool, after malloc_trim {} MiB, Foyer memory {} MiB of {} MiB, {} S3 GETs",
+        settled >> 20, pooled >> 20, trimmed >> 20, usage >> 20, MEMORY >> 20, s3.gets());
     node.shutdown().await.unwrap();
     assert!(usage <= MEMORY as u64, "Foyer weighs {usage} bytes against a {MEMORY} byte budget");
     assert!(settled <= MEMORY as u64 + BUDGET_OVERHEAD,
@@ -841,7 +797,7 @@ async fn restarted_cas_node_announces_and_serves_its_spilled_chunk() {
             config
         };
         let mut source_config = config(&holder_path);
-        source_config.origin = Some(origin.config(4));
+        source_config.origin = Some(origin.config());
         let first = AssetClass::register(source_config).await.unwrap();
         let bytes = first.indexed_chunk(hash, data.len() as u64).read_chunk().await.unwrap();
         assert_eq!(&bytes[..], &data);
@@ -889,7 +845,7 @@ async fn the_first_node_reads_a_verified_chunk_with_no_bootstrap_peers() {
     let mut config = AssetClassConfig::new("chunks", directory.path());
     config.cas_memory_bytes = 160 << 20;
     config.cache_budget_bytes = 128 << 20;
-    config.origin = Some(origin.config(2));
+    config.origin = Some(origin.config());
     config.peer = Some(PeerConfig { bind_addr: BIND, relay: RelaySetting::Disabled, ..PeerConfig::default() });
     let node = AssetClass::register(config).await.unwrap();
 
@@ -923,7 +879,7 @@ async fn the_last_node_serves_from_s3_and_learns_a_later_joiner() {
             node
         };
 
-        let survivor = start("survivor", "aws/us-west-2a", PeerReach::Local, Some(origin.config(2))).await;
+        let survivor = start("survivor", "aws/us-west-2a", PeerReach::Local, Some(origin.config())).await;
         let old = start("old", "aws/us-west-2b", PeerReach::Global, None).await;
         let first_hash = BlakeHash::hash(&first);
         old.0.cache.insert(first_hash, first.len() as u64, first.clone().into()).await.unwrap();
@@ -967,7 +923,7 @@ async fn conflicting_index_lengths_do_not_fail_an_unrelated_reader() {
         let mut config = AssetClassConfig::new("chunks", directory.path());
         config.cas_memory_bytes = 160 << 20;
         config.cache_budget_bytes = 128 << 20;
-        config.origin = Some(origin.config(2));
+        config.origin = Some(origin.config());
         let node = AssetClass::register(config).await.unwrap();
 
         let invalid = node.indexed_chunk(hash, size - 1);
@@ -1002,7 +958,7 @@ async fn a_damaged_cache_chunk_is_reloaded_from_signed_s3() {
             let mut config = AssetClassConfig::new("chunks", directory.path());
             config.cas_memory_bytes = 160 << 20;
             config.cache_budget_bytes = 128 << 20;
-            config.origin = Some(origin.config(2));
+            config.origin = Some(origin.config());
             AssetClass::register(config)
         };
         let node = start().await.unwrap();
@@ -1051,9 +1007,9 @@ async fn a_mixed_cluster_reads_from_the_global_holder_after_local_loss() {
             let mut config = AssetClassConfig::new("chunks", directory.path().join(name));
             config.cas_memory_bytes = budget.0 << 20;
             config.cache_budget_bytes = budget.1 << 20;
-            config.origin = Some(source.config(4));
+            config.origin = Some(source.config());
             config.peer = Some(PeerConfig { bind_addr: BIND, relay: RelaySetting::Disabled, ..PeerConfig::default() });
-            config.request_limits = Some(RequestLimits::new(2.try_into().unwrap(), 1.try_into().unwrap(), 1.try_into().unwrap()).unwrap());
+            config.request_limits = Some(RequestLimits::new(1.try_into().unwrap()).unwrap());
             let class = AssetClass::register(config).await.unwrap();
             class.set_node_topology(Some(NodeTopology {
                 provider: location.split('/').next().unwrap().into(), location: location.into(), region: None, zone: None, reach,

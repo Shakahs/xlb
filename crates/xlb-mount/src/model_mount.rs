@@ -74,18 +74,18 @@ pub struct ModelMount {
     class: AssetClass,
     entries: Arc<RwLock<ModelEntries>>,
     runtime: Handle,
-    concurrency: usize,
+    chunk_window: usize,
 }
 
 impl ModelMount {
-    pub async fn start(root: &Path, class: AssetClass, concurrency: usize) -> Result<(Self, BackgroundSession)> {
+    pub async fn start(root: &Path, class: AssetClass, chunk_window: usize) -> Result<(Self, BackgroundSession)> {
         match tokio::fs::create_dir_all(root).await {
             Ok(()) => {}
             Err(error) if error.raw_os_error() == Some(libc::ENOTCONN) => {}
             Err(error) => return Err(error.into()),
         }
         let mount = Self {
-            root: root.to_owned(), class, entries: Arc::default(), runtime: Handle::current(), concurrency,
+            root: root.to_owned(), class, entries: Arc::default(), runtime: Handle::current(), chunk_window,
         };
         let filesystem = mount.clone();
         let session = tokio::task::spawn_blocking(move || {
@@ -134,7 +134,7 @@ impl ModelMount {
             .map(|ordinal| async move {
                 let (_, report) = file.read_chunk(ordinal).await.map_err(|error| self.check_read(ino, file, error))?;
                 Ok::<_, anyhow::Error>(report)
-            }).buffer_unordered(self.concurrency);
+            }).buffer_unordered(self.chunk_window);
         let mut sources = FetchSources::default();
         let mut peer_bytes = 0;
         while let Some(report) = chunks.try_next().await? {
@@ -185,7 +185,7 @@ impl ModelMount {
             let file = &file;
             let mut reads = stream::iter(0..file.index.chunks.len() as u64)
                 .map(|ordinal| file.read_chunk(ordinal))
-                .buffered(self.concurrency);
+                .buffered(self.chunk_window);
             let mut hasher = blake3::Hasher::new();
             while let Some((body, _)) = reads.try_next().await? {
                 hasher.update(&body);

@@ -1,0 +1,23 @@
+load("//tools/rust:rust_library.bzl", "rust_library")
+
+rust_library(
+    name = "xlb_s3",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "xlb_s3",
+    edition = "2021",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//vendor/xlb/crates/xlb-core:xlb_core",
+        "@imgcloud_crates//:aws-s3-transfer",
+        "@imgcloud_crates//:aws-sdk-s3",
+        "@imgcloud_crates//:aws-smithy-runtime-api",
+        "@imgcloud_crates//:aws-smithy-types",
+        "@imgcloud_crates//:bytes",
+        "@imgcloud_crates//:serde",
+        "@imgcloud_crates//:http-body",
+        "@imgcloud_crates//:thiserror",
+        "@imgcloud_crates//:tokio",
+    ],
+)
+
+filegroup(name = "traced_sources", srcs = glob(["src/**/*.rs"]), visibility = ["//doc:__pkg__"])

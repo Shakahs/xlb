@@ -43,15 +43,16 @@ struct CasSnapshotter {
     store: SnapshotStore,
     state: Mutex<SnapshotState>,
     class: AssetClass,
-    /// Chunk fetches in flight for each new layer's prefetch.
-    concurrency: usize,
+    /// Chunk fetches in flight for each new layer's prefetch: as many as
+    /// the S3 transfer manager's memory pool holds.
+    chunk_window: usize,
 }
 
 // [impl -> dsn~xlb-fuse-snapshots~2]
 pub async fn serve_snapshots(
     config: SnapshotSettings,
     class: AssetClass,
-    concurrency: usize,
+    chunk_window: usize,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
     // [impl -> dsn~xlb-fuse-request-size~1]
@@ -66,7 +67,7 @@ pub async fn serve_snapshots(
             sessions.insert(record.id.clone(), session);
         }
     }
-    let snapshots = Arc::new(CasSnapshotter { store, state: Mutex::new(SnapshotState { records, sessions }), class, concurrency });
+    let snapshots = Arc::new(CasSnapshotter { store, state: Mutex::new(SnapshotState { records, sessions }), class, chunk_window });
     let directory = config.socket.parent().context("snapshot socket needs a parent directory")?;
     tokio::fs::create_dir_all(directory).await?;
     match tokio::fs::remove_file(&config.socket).await {
@@ -253,9 +254,9 @@ impl CasSnapshotter {
             let _ = fs::remove_dir_all(self.store.directory(&record));
         } else if let Some((digest, _)) = remote {
             if let Some(archive) = archive {
-                let concurrency = self.concurrency;
+                let chunk_window = self.chunk_window;
                 tokio::spawn(async move {
-                    if let Err(error) = prefetch_layer(archive, concurrency).await {
+                    if let Err(error) = prefetch_layer(archive, chunk_window).await {
                         tracing::warn!(%digest, %error, "prefetch OCI layer");
                     }
                 });

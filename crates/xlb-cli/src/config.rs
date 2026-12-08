@@ -14,7 +14,8 @@
 //!       "region": "auto",
 //!       "key_template": "models/blake3/{blake3}",
 //!       "access_key_id_env": "AWS_ACCESS_KEY_ID",
-//!       "secret_access_key_env": "AWS_SECRET_ACCESS_KEY"
+//!       "secret_access_key_env": "AWS_SECRET_ACCESS_KEY",
+//!       "s3_timeouts": { "connect_milliseconds": 500, "read_milliseconds": 5000, "attempt_milliseconds": 30000 }
 //!     }
 //!   }]
 //! }
@@ -27,7 +28,7 @@ use std::{net::SocketAddr, num::NonZeroUsize, path::PathBuf, time::Duration};
 use anyhow::{bail, Context};
 use serde::{Deserialize, Serialize};
 use xlb::{
-    origin::{DEFAULT_KEY_TEMPLATE, DEFAULT_ORIGIN_CONCURRENCY, DEFAULT_ORIGIN_RETRIES},
+    origin::{S3Timeouts, DEFAULT_KEY_TEMPLATE},
     peer::{DEFAULT_PEER_CONCURRENCY, DEFAULT_PEER_PORT},
     Credentials, OriginConfig, PeerConfig, RelaySetting,
 };
@@ -61,28 +62,10 @@ pub struct NodeSettings {
     /// Serve the containerd snapshot service over a node-local Unix socket.
     #[serde(default)]
     pub snapshotter: Option<xlb_mount::SnapshotSettings>,
-    /// Maximum active OCI chunk downloads across pulls on this node.
-    #[serde(default = "default_chunk_concurrency")]
-    pub chunk_concurrency: NonZeroUsize,
-    /// Maximum in-flight outgoing data and metadata requests across classes.
-    #[serde(default = "default_total_request_concurrency")]
-    pub total_request_concurrency: NonZeroUsize,
-    #[serde(default = "default_s3_request_concurrency")]
-    pub s3_request_concurrency: NonZeroUsize,
+    /// Maximum outgoing peer requests across classes. The S3 transfer
+    /// manager adapts S3 request concurrency within its memory pool.
     #[serde(default = "default_peer_request_concurrency")]
     pub peer_request_concurrency: NonZeroUsize,
-}
-
-fn default_chunk_concurrency() -> NonZeroUsize {
-    NonZeroUsize::new(32).unwrap()
-}
-
-fn default_total_request_concurrency() -> NonZeroUsize {
-    NonZeroUsize::new(32).unwrap()
-}
-
-fn default_s3_request_concurrency() -> NonZeroUsize {
-    NonZeroUsize::new(32).unwrap()
 }
 
 fn default_peer_request_concurrency() -> NonZeroUsize {
@@ -243,10 +226,6 @@ pub struct OriginSettings {
     /// Object key with a `{blake3}` token.
     #[serde(default = "default_key_template")]
     pub key_template: String,
-    #[serde(default = "default_origin_concurrency")]
-    pub concurrency: NonZeroUsize,
-    #[serde(default = "default_origin_retries")]
-    pub retries: u32,
     #[serde(default, skip_serializing)]
     pub access_key_id: Option<String>,
     #[serde(default, skip_serializing)]
@@ -257,6 +236,10 @@ pub struct OriginSettings {
     /// Environment variable holding the secret, when it is not inline.
     #[serde(default)]
     pub secret_access_key_env: Option<String>,
+    /// Connect, read and attempt timeouts of each S3 request; the defaults
+    /// when a settings file from before them leaves them out.
+    #[serde(default)]
+    pub s3_timeouts: S3Timeouts,
 }
 
 impl std::fmt::Debug for OriginSettings {
@@ -275,12 +258,6 @@ fn default_region() -> String {
 }
 fn default_key_template() -> String {
     DEFAULT_KEY_TEMPLATE.into()
-}
-fn default_origin_concurrency() -> NonZeroUsize {
-    NonZeroUsize::new(DEFAULT_ORIGIN_CONCURRENCY).unwrap()
-}
-fn default_origin_retries() -> u32 {
-    DEFAULT_ORIGIN_RETRIES
 }
 
 impl OriginSettings {
@@ -306,12 +283,11 @@ impl OriginSettings {
             bucket: self.bucket.clone(),
             region: self.region.clone(),
             key_template: self.key_template.clone(),
+            timeouts: self.s3_timeouts,
             credentials: Credentials {
                 access_key_id: secret(&self.access_key_id, &self.access_key_id_env, "access_key_id")?,
                 secret_access_key: secret(&self.secret_access_key, &self.secret_access_key_env, "secret_access_key")?,
             },
-            concurrency: self.concurrency,
-            retries: self.retries,
         })
     }
 }
@@ -355,7 +331,6 @@ mod tests {
         assert_eq!(cfg.node.socket_mode().unwrap(), 0o666);
         assert_eq!(cfg.node.peer_class, "unknown");
         assert!(cfg.node.metrics_path.is_none());
-        assert_eq!(cfg.node.chunk_concurrency.get(), 32);
 
         let class = &cfg.classes[0];
         let peer = class.peer_config().unwrap().expect("peer tier on by default");
@@ -403,7 +378,8 @@ mod tests {
               "endpoint": "https://fly.storage.tigris.dev",
               "bucket": "artifacts",
               "access_key_id_env": "KEY_ID",
-              "secret_access_key_env": "KEY_SECRET"
+              "secret_access_key_env": "KEY_SECRET",
+              "s3_timeouts": { "connect_milliseconds": 1, "read_milliseconds": 1, "attempt_milliseconds": 1 }
             }"#,
         );
         let env = |name: &str| match name {
@@ -412,7 +388,6 @@ mod tests {
             _ => None,
         };
         let config = settings.resolve(env).unwrap();
-        assert_eq!(config.concurrency.get(), 32);
         assert_eq!(config.region, "auto");
         assert_eq!(config.key_template, "models/blake3/{blake3}");
         assert_eq!(config.credentials.access_key_id, "id");
@@ -427,7 +402,8 @@ mod tests {
               "endpoint": "http://127.0.0.1:9000",
               "bucket": "b",
               "access_key_id": "inline-id",
-              "secret_access_key": "inline-secret"
+              "secret_access_key": "inline-secret",
+              "s3_timeouts": { "connect_milliseconds": 1, "read_milliseconds": 1, "attempt_milliseconds": 1 }
             }"#,
         );
         assert!(settings.resolve(|_| None).is_ok());

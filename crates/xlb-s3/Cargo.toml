@@ -1,0 +1,22 @@
+[package]
+name = "xlb-s3"
+version = "0.8.51"
+edition = "2021"
+authors = ["yah Dev <human@yah.dev>"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/yah-ai/xlb"
+description = "xlb's transfers to and from its S3 CAS bucket through the AWS Transfer Manager for Amazon S3"
+
+# The supported build is Bazel, against the pinned crate universe of the
+# enclosing repository. These requirements mirror what that universe provides.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+aws-s3-transfer = { version = "=1.0.0", features = ["sdk-v1"] }
+aws-sdk-s3 = { version = "=1.163.0", default-features = false, features = ["rt-tokio", "rustls"] }
+aws-smithy-runtime-api = { version = "=1.22.1", features = ["client"] }
+aws-smithy-types = { version = "=1.9.5", features = ["http-body-1-x"] }
+bytes = "1"
+serde = { version = "1", features = ["derive"] }
+http-body = "1"
+thiserror = "2.0"
+tokio = { version = "1", features = ["macros", "sync"] }
+xlb-core = { path = "../xlb-core", version = "0.8.51" }

@@ -24,29 +24,29 @@ use xlb_core::image::{IMAGE_CHUNK_BYTES, IMAGE_DIGEST_PREFIX, IMAGE_INDEX_LIMIT,
 struct ImageMirror {
     class: AssetClass,
     index: Arc<RwLock<HashMap<String, Arc<ImageBlobIndex>>>>,
-    concurrency: usize,
+    chunk_window: usize,
 }
 
 // [impl -> dsn~xlb-image-mirror~1]
 #[expect(clippy::disallowed_methods, reason = "the XLB daemon's production OCI image mirror server")]
-pub async fn serve(class: AssetClass, concurrency: usize, cancel: tokio_util::sync::CancellationToken) -> Result<()> {
+pub async fn serve(class: AssetClass, chunk_window: usize, cancel: tokio_util::sync::CancellationToken) -> Result<()> {
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 5477))
         .await
         .context("bind OCI image mirror")?;
-    axum::serve(listener, router(class, concurrency))
+    axum::serve(listener, router(class, chunk_window))
         .with_graceful_shutdown(cancel.cancelled_owned()).await?;
     Ok(())
 }
 
 #[expect(clippy::disallowed_methods, reason = "the XLB daemon's production OCI image mirror router")]
-fn router(class: AssetClass, concurrency: usize) -> Router {
+fn router(class: AssetClass, chunk_window: usize) -> Router {
     Router::new()
         .route("/v2/", get(|| async {
             ([("docker-distribution-api-version", "registry/2.0")], StatusCode::OK)
         }))
         .route("/v2/{*path}", get(serve_blob))
         .with_state(ImageMirror {
-            class, index: Arc::default(), concurrency,
+            class, index: Arc::default(), chunk_window,
         })
 }
 
@@ -82,7 +82,7 @@ impl ImageMirror {
                 let size = (blob.size_bytes - offset).min(IMAGE_CHUNK_BYTES as u64);
                 let chunk = self.class.indexed_chunk(blob.chunks[position], size);
                 open_slice((chunk, 0..size as usize, None))
-            }).buffered(self.concurrency);
+            }).buffered(self.chunk_window);
             let mut hasher = blake3::Hasher::new();
             while let Some(bytes) = chunks.try_next().await? {
                 hasher.update(&bytes);
@@ -176,7 +176,7 @@ impl ImageMirror {
         let class = self.class.clone();
         let first = start / chunk_bytes;
         let last = end.div_ceil(chunk_bytes);
-        let width = self.concurrency;
+        let width = self.chunk_window;
         let cached = self.index.clone();
         let resolved = blob.clone();
         let sources = stream::iter((first..last).step_by(width))

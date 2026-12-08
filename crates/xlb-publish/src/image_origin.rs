@@ -10,7 +10,7 @@ use std::{
 use anyhow::{Context, ensure};
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt, stream};
-use opendal::Operator;
+use xlb_s3::CasBucket;
 use serde::Deserialize;
 use tokio::{io::{AsyncRead, AsyncReadExt}, process::Child, sync::Semaphore};
 use tokio_util::io::SyncIoBridge;
@@ -115,30 +115,32 @@ impl ApplicationImage {
 
     /// Make the complete image visible when its manifest index is published.
     // [impl -> dsn~xlb-application-images~1]
-    pub async fn publish(&self, origin: &Operator, concurrency: usize) -> anyhow::Result<()> {
-        ensure!(concurrency > 0, "CAS upload concurrency must be positive");
-        let uploads = Arc::new(Semaphore::new(concurrency));
+    /// Blobs and layer streams share one window of chunks held for upload,
+    /// as many as the S3 transfer manager's memory pool holds.
+    pub async fn publish(&self, origin: &CasBucket) -> anyhow::Result<()> {
+        let window = origin.chunk_window();
+        let uploads = Arc::new(Semaphore::new(window));
         stream::iter(&self.content).map(Ok)
-            .try_for_each_concurrent(concurrency, |blob| async {
+            .try_for_each_concurrent(window, |blob| async {
                 if let Some(layer) = &blob.layer {
-                    layer.publish(blob, origin, uploads.clone(), concurrency).await?;
+                    layer.publish(blob, origin, uploads.clone(), window).await?;
                 }
-                blob.publish(origin, uploads.clone(), concurrency).await
+                blob.publish(origin, uploads.clone(), window).await
             }).await?;
-        self.manifest.publish(origin, uploads, concurrency).await
+        self.manifest.publish(origin, uploads, window).await
     }
 }
 
 impl LayerPublication {
     // [impl -> dsn~xlb-fuse-snapshots~2]
-    async fn publish(&self, blob: &ImageBlob, origin: &Operator, uploads: Arc<Semaphore>, concurrency: usize) -> anyhow::Result<()> {
+    async fn publish(&self, blob: &ImageBlob, origin: &CasBucket, uploads: Arc<Semaphore>, window: usize) -> anyhow::Result<()> {
         let bytes = read_metadata(&self.path, LAYER_INDEX_LIMIT)?;
         ensure!(self.key.ends_with(blake3::hash(&bytes).to_hex().as_str()), "OCI filesystem index differs from its descriptor");
         let index: LayerIndex = serde_json::from_slice(&bytes)?;
         let archive = index.archive;
         ensure!(archive.is_complete(), "OCI filesystem index has an incomplete archive");
         let stored = object_stored(origin, &self.key, bytes.len() as u64).await?
-            && origin.read_with(&self.key).range(..bytes.len() as u64).await?.to_bytes() == bytes;
+            && origin.read_bounded(&self.key, LAYER_INDEX_LIMIT).await?.is_some_and(|stored| stored == bytes);
         if stored {
             let mut chunks = stream::iter(0..archive.chunks.len() as u64).map(|ordinal| {
                 let uploads = uploads.clone();
@@ -147,7 +149,7 @@ impl LayerPublication {
                     let _permit = uploads.acquire_owned().await?;
                     cas_chunk_stored(origin, chunk.0, chunk.1).await
                 }
-            }).buffer_unordered(concurrency);
+            }).buffer_unordered(window);
             let mut complete = true;
             while let Some(present) = chunks.try_next().await? { complete &= present; }
             if complete { return Ok(()); }
@@ -179,41 +181,37 @@ impl LayerPublication {
             let result = publish_cas_chunk(origin, bytes).await;
             drop(permit);
             result
-        }).try_buffer_unordered(concurrency).try_for_each(|_| async { Ok(()) }).await?;
+        }).try_buffer_unordered(window).try_for_each(|_| async { Ok(()) }).await?;
         decode.await??;
         if let Some(process) = process.as_mut() {
             ensure!(process.wait().await?.success(), "rules_img layer reconstruction failed");
         }
-        origin.write(&self.key, bytes).await?;
+        origin.put(&self.key, Bytes::from(bytes)).await?;
         Ok(())
     }
 }
 
 impl ImageBlob {
-    async fn publish(&self, origin: &Operator, uploads: Arc<Semaphore>, concurrency: usize) -> anyhow::Result<()> {
+    async fn publish(&self, origin: &CasBucket, uploads: Arc<Semaphore>, window: usize) -> anyhow::Result<()> {
         let descriptor = &self.descriptor;
         let digest = oci_digest_hex(&descriptor.digest)?;
         let index_key = format!("{IMAGE_INDEX_PREFIX}{digest}");
-        match origin.read(&index_key).await {
-            Ok(bytes) => {
-                let entry: ImageBlobIndex = serde_json::from_slice(&bytes.to_vec())?;
-                ensure!(entry.matches_root(BlakeHash::from_hex(digest)?) && entry.size_bytes == descriptor.size && entry.media_type == descriptor.media_type,
-                    "published OCI index differs from the layout descriptor");
-                let complete = stream::iter(entry.chunks.iter().enumerate().map(|(position, hash)| {
-                    let size = (entry.size_bytes - position as u64 * IMAGE_CHUNK_BYTES as u64).min(IMAGE_CHUNK_BYTES as u64);
-                    let uploads = uploads.clone();
-                    async move {
-                        let _permit = uploads.acquire_owned().await?;
-                        cas_chunk_stored(origin, *hash, size).await
-                    }
-                })).buffer_unordered(concurrency).try_collect::<Vec<_>>().await?;
-                if (entry.chunks.len() < 2 || !entry.chaining_values.is_empty()) && complete.into_iter().all(|present| present) {
-                    return Ok(());
+        if let Some(bytes) = origin.read_bounded(&index_key, IMAGE_INDEX_LIMIT).await? {
+            let entry: ImageBlobIndex = serde_json::from_slice(&bytes)?;
+            ensure!(entry.matches_root(BlakeHash::from_hex(digest)?) && entry.size_bytes == descriptor.size && entry.media_type == descriptor.media_type,
+                "published OCI index differs from the layout descriptor");
+            let complete = stream::iter(entry.chunks.iter().enumerate().map(|(position, hash)| {
+                let size = (entry.size_bytes - position as u64 * IMAGE_CHUNK_BYTES as u64).min(IMAGE_CHUNK_BYTES as u64);
+                let uploads = uploads.clone();
+                async move {
+                    let _permit = uploads.acquire_owned().await?;
+                    cas_chunk_stored(origin, *hash, size).await
                 }
-                tracing::warn!(digest = %descriptor.digest, "repairing incomplete OCI blob");
+            })).buffer_unordered(window).try_collect::<Vec<_>>().await?;
+            if (entry.chunks.len() < 2 || !entry.chaining_values.is_empty()) && complete.into_iter().all(|present| present) {
+                return Ok(());
             }
-            Err(error) if error.kind() == opendal::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+            tracing::warn!(digest = %descriptor.digest, "repairing incomplete OCI blob");
         }
         tracing::info!(digest = %descriptor.digest, bytes = descriptor.size, "publishing OCI blob to Tigris");
         let reader = BlobReader::open(&self.input, descriptor.size, digest).await?;
@@ -238,7 +236,7 @@ impl ImageBlob {
             drop(permit);
             Ok::<_, anyhow::Error>((hash, positioned))
         })
-            .try_buffered(concurrency).try_collect().await
+            .try_buffered(window).try_collect().await
             .with_context(|| format!("publish OCI blob {}", descriptor.digest))?;
         let (chunks, values): (Vec<_>, Vec<_>) = ranges.into_iter().unzip();
         let index = ImageBlobIndex {
@@ -247,7 +245,7 @@ impl ImageBlob {
         };
         let index = serde_json::to_vec(&index)?;
         ensure!(index.len() <= IMAGE_INDEX_LIMIT, "OCI blob index exceeds its read limit");
-        origin.write(&index_key, index).await?;
+        origin.put(&index_key, Bytes::from(index)).await?;
         tracing::info!(digest = %descriptor.digest, bytes = descriptor.size, "published OCI blob index");
         Ok(())
     }

@@ -3,7 +3,6 @@
 pub mod allocator;
 mod cache_checkpoint;
 pub mod cas_cache;
-mod chunk_admission;
 mod inventory_publication;
 pub mod metrics;
 pub mod origin;
@@ -20,13 +19,43 @@ mod transfer_policy;
 #[path = "swarm_tests.rs"]
 mod swarm_tests;
 
-pub use chunk_admission::{ChunkAdmission, TransferPriority};
 pub use metrics::{FetchObserver, FetchReport};
 pub use origin::{Credentials, OriginConfig, S3RequestEvent, S3RequestStats};
 pub use peer::{NodeId, PeerAddr, PeerConfig, RelaySetting, RelayUrl};
 pub use request_limits::{RequestLimits, RequestStats};
 pub use source::{FetchProgress, FetchTier, ProgressSink};
 pub use xlb_core::{BlakeHash, FetchSources, InvalidHash, NodeTopology};
+pub use xlb_s3::TransferMemory;
+
+/// Whether a reader is waiting for the chunk or XLB fetches it ahead of reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferPriority {
+    Demand,
+    Background,
+}
+
+impl TransferPriority {
+    /// The S3 transfer manager's scheduling priority for this transfer.
+    // [impl -> dsn~xlb-fuse-snapshots~2]
+    fn s3_priority(self) -> u8 {
+        match self {
+            Self::Demand => xlb_s3::DEMAND_PRIORITY,
+            Self::Background => xlb_s3::BACKGROUND_PRIORITY,
+        }
+    }
+}
+
+#[cfg(test)]
+mod transfer_priority_tests {
+    use super::TransferPriority;
+
+    // [utest -> dsn~xlb-fuse-snapshots~2]
+    #[test]
+    fn demand_reads_take_the_highest_s3_priority_and_background_reads_the_lowest() {
+        assert_eq!(TransferPriority::Demand.s3_priority(), u8::MAX);
+        assert_eq!(TransferPriority::Background.s3_priority(), 1);
+    }
+}
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -92,8 +121,12 @@ pub struct AssetClassConfig {
     pub cas_memory_bytes: usize,
     pub peer: Option<PeerConfig>,
     pub origin: Option<OriginConfig>,
+    /// The daemon-wide peer request limit; a class without one limits its
+    /// own peer requests by its peer concurrency.
     pub request_limits: Option<RequestLimits>,
-    pub chunk_limit: Option<ChunkAdmission>,
+    /// The S3 transfer manager's memory pool shared by the daemon's classes;
+    /// a class without one builds its own.
+    pub transfer_memory: Option<TransferMemory>,
     pub observer: Option<FetchObserver>,
 }
 
@@ -107,7 +140,7 @@ impl AssetClassConfig {
             peer: None,
             origin: None,
             request_limits: None,
-            chunk_limit: None,
+            transfer_memory: None,
             observer: None,
         }
     }
@@ -158,7 +191,6 @@ struct ClassInner {
     origin: Option<Origin>,
     flights: Mutex<HashMap<BlakeHash, FlightEntry>>,
     transfers: TaskTracker,
-    chunk_limit: Option<ChunkAdmission>,
     shutdown: CancellationToken,
 }
 
@@ -170,14 +202,19 @@ impl AssetClass {
     pub async fn register(config: AssetClassConfig) -> Result<Self> {
         let limits = match config.request_limits {
             Some(limits) => limits,
-            None => {
-                let origin = config.origin.as_ref().map(|origin| origin.concurrency);
-                let peer = config.peer.as_ref().map(|peer| peer.concurrency);
-                let total = origin.or(peer).unwrap_or(NonZeroUsize::MIN);
-                RequestLimits::new(total, origin.unwrap_or(total), peer.unwrap_or(total))?
-            }
+            None => RequestLimits::new(config.peer.as_ref().map_or(NonZeroUsize::MIN, |peer| peer.concurrency))?,
         };
-        let origin = config.origin.map(|origin| Origin::new(origin, limits.clone())).transpose()?;
+        let origin = match config.origin {
+            Some(origin) => {
+                let memory = match config.transfer_memory {
+                    Some(memory) => memory,
+                    None => TransferMemory::automatic()
+                        .map_err(|error| Error::Config(format!("size the S3 transfer memory pool: {error}")))?,
+                };
+                Some(Origin::new(origin, &memory)?)
+            }
+            None => None,
+        };
         let cache_dir = std::path::absolute(&config.cache_dir)?;
         let disk = usize::try_from(config.cache_budget_bytes)
             .map_err(|_| Error::Config("CAS disk budget exceeds the platform limit".into()))?;
@@ -198,7 +235,6 @@ impl AssetClass {
             origin,
             flights: Mutex::default(),
             transfers: TaskTracker::new(),
-            chunk_limit: config.chunk_limit,
             shutdown: CancellationToken::new(),
         })))
     }
@@ -302,8 +338,8 @@ impl AssetClass {
         }
     }
 
-    // A demand read that joins a transfer still waiting for admission
-    // promotes it.
+    // A demand read that joins a background transfer raises its S3
+    // transfer to the highest priority.
     // [impl -> dsn~xlb-fuse-snapshots~2]
     fn join_flight(&self, hash: BlakeHash, size: u64, priority: TransferPriority) -> Result<(u64, Flight)> {
         let mut flights = self.0.flights.lock().unwrap();
@@ -325,15 +361,8 @@ impl AssetClass {
         use tracing::Instrument;
         self.0.transfers.spawn(async move {
             let started = Instant::now();
-            let admission = class.0.chunk_limit.clone();
             let outcome = tokio::select! {
-                result = async {
-                    let _slot = match &admission {
-                        Some(admission) => Some(admission.admit(priority, &promotion).await),
-                        None => None,
-                    };
-                    class.transfer_chunk(hash, size).await
-                } => result,
+                result = class.transfer_chunk(hash, size, priority, &promotion) => result,
                 () = class.0.shutdown.cancelled() => Err(Error::FetchFailed {
                     hash, detail: "XLB is shutting down".into(),
                 }),
@@ -374,7 +403,7 @@ impl AssetClass {
     }
 
     // [impl -> dsn~xlb-supervised-lifecycle~1]
-    async fn transfer_chunk(&self, hash: BlakeHash, size: u64) -> Result<Fetched> {
+    async fn transfer_chunk(&self, hash: BlakeHash, size: u64, priority: TransferPriority, promotion: &Notify) -> Result<Fetched> {
         use transfer_policy::{ChunkAction, ChunkEvent, ChunkTransfer, Sources};
 
         if size == 0 || size > xlb_core::chunks::CAS_CHUNK_BYTES {
@@ -419,7 +448,7 @@ impl AssetClass {
                 }
                 ChunkAction::ReadOrigin => {
                     let origin = self.0.origin.as_ref().expect("selected backing store");
-                    match origin.read_chunk(hash, size as usize).await {
+                    match origin.read_chunk(hash, size as usize, priority, promotion).await {
                         Ok(body) => match VerifiedChunk::verify(hash, size, body).await {
                             Ok(chunk) => {
                                 verified = Some(chunk);

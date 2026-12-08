@@ -8,12 +8,12 @@ rust_library(
     visibility = ["//visibility:public"],
     deps = [
         "//vendor/xlb/crates/xlb-core:xlb_core",
+        "//vendor/xlb/crates/xlb-s3:xlb_s3",
         "@imgcloud_crates//:anyhow",
         "@imgcloud_crates//:blake3",
         "@imgcloud_crates//:bytes",
         "@imgcloud_crates//:flate2",
         "@imgcloud_crates//:futures",
-        "@imgcloud_crates//:opendal",
         "@imgcloud_crates//:ruzstd",
         "@imgcloud_crates//:rust-fsm",
         "@imgcloud_crates//:serde",

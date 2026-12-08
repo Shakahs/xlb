@@ -19,25 +19,21 @@ path = "src/lib.rs"
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 opentelemetry = { version = "=0.32.0", default-features = false, features = ["metrics"] }
 xlb-core = { path = "../xlb-core", version = "0.8.51" }
-backon = "=1.6.0"
+xlb-s3 = { path = "../xlb-s3", version = "0.8.51" }
 blake3 = "1"
 bytes = { version = "1", features = ["serde"] }
 dashmap = "6"
 foyer = { version = "=0.22.6", features = ["serde"] }
 futures = "0.3"
-http = "1"
 iroh = { version = "=1.5.0", default-features = false, features = ["tls-aws-lc-rs"] }
 libc = "0.2"
 noq-proto = { version = "=1.5.0", default-features = false }
-opendal = { version = "=0.59.5", default-features = false, features = ["executors-tokio", "http-transport-reqwest", "layers-otel-metrics", "layers-otel-trace", "layers-retry", "layers-timeout", "services-s3"] }
-opendal-http-transport-reqwest = "=0.59.5"
 p2panda-core = "=0.8.1"
 p2panda-net = { version = "=0.8.1", default-features = false, features = ["address_book", "iroh_endpoint", "gossip", "discovery", "sync", "supervisor"] }
 p2panda-store = { version = "=0.8.1", features = ["sqlite"] }
 p2panda-sync = "=0.8.1"
 rand = "0.10"
 ractor = { version = "=0.16.6", default-features = false, features = ["tokio_runtime"] }
-reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 rust-fsm = "=0.8.0"
 serde = { version = "1", features = ["derive"] }
 thiserror = "2.0"
@@ -52,3 +48,7 @@ opentelemetry_sdk = { version = "=0.32.0", default-features = false, features = 
 sha2 = "0.11"
 tempfile = "3"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+async-trait = "0.1"
+hyper-util = { version = "0.1", features = ["server-auto", "tokio"] }
+s3s = { version = "=0.17.0", default-features = false }
+s3s-fs = "=0.17.0"

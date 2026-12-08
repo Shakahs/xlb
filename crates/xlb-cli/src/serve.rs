@@ -5,7 +5,7 @@ use std::{num::NonZeroUsize, sync::Arc, time::{Duration, Instant}};
 use anyhow::{Context, Result};
 use tokio::sync::broadcast;
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
-use xlb::{AssetClass, AssetClassConfig, RequestLimits};
+use xlb::{AssetClass, AssetClassConfig, RequestLimits, TransferMemory};
 
 use crate::{
     config::NodeConfig,
@@ -18,11 +18,7 @@ pub async fn run(config_path: &str, socket_flag: Option<&str>) -> Result<()> {
     let cfg = NodeConfig::load(config_path)?;
     let socket = effective_socket(socket_flag, cfg.node.socket.as_deref());
     let socket_mode = cfg.node.socket_mode()?;
-    let request_limits = RequestLimits::new(
-        cfg.node.total_request_concurrency,
-        cfg.node.s3_request_concurrency,
-        cfg.node.peer_request_concurrency,
-    )?;
+    let request_limits = RequestLimits::new(cfg.node.peer_request_concurrency)?;
     let observed_limits = request_limits.clone();
     let _limit_reporter = AbortOnDropHandle::new(tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(5));
@@ -30,9 +26,7 @@ pub async fn run(config_path: &str, socket_flag: Option<&str>) -> Result<()> {
         loop {
             interval.tick().await;
             let stats = observed_limits.stats();
-            tracing::info!(total = stats.total, s3 = stats.origin, peer = stats.peer,
-                total_peak = stats.total_peak, s3_peak = stats.origin_peak, peer_peak = stats.peer_peak,
-                "XLB request concurrency");
+            tracing::info!(peer = stats.peer, peer_peak = stats.peer_peak, "XLB peer request concurrency");
         }
     }));
 
@@ -48,11 +42,13 @@ pub async fn run(config_path: &str, socket_flag: Option<&str>) -> Result<()> {
     let rate_metrics = Arc::clone(&metrics);
     let _rate_reporter = AbortOnDropHandle::new(tokio::spawn(async move { rate_metrics.log_transfer_rates().await }));
 
-    let concurrency = cfg.node.chunk_concurrency.get();
-    let chunk_limit = xlb::ChunkAdmission::new(concurrency);
-    tracing::info!(chunk_limit = concurrency, total_limit = cfg.node.total_request_concurrency.get(),
-        s3_limit = cfg.node.s3_request_concurrency.get(), peer_limit = cfg.node.peer_request_concurrency.get(),
-        "XLB download limits");
+    // One S3 transfer manager memory pool for the process: every class and
+    // every download window shares it, and a window holds as many chunks as
+    // the pool does.
+    let transfer_memory = TransferMemory::automatic().context("size the S3 transfer memory pool")?;
+    let chunk_window = transfer_memory.chunk_window();
+    tracing::info!(transfer_memory_bytes = transfer_memory.capacity_bytes(), chunk_window,
+        peer_limit = cfg.node.peer_request_concurrency.get(), "XLB download limits");
     let mut classes = Vec::new();
     let mut model_sessions = Vec::new();
     for cc in &cfg.classes {
@@ -71,14 +67,14 @@ pub async fn run(config_path: &str, socket_flag: Option<&str>) -> Result<()> {
         config.peer = cc.peer_config()?;
         config.origin = cc.origin_config()?;
         config.request_limits = Some(request_limits.clone());
-        config.chunk_limit = Some(chunk_limit.clone());
+        config.transfer_memory = Some(transfer_memory.clone());
         config.observer = Some(metrics.observer());
         let has_origin = config.origin.is_some();
         let class = AssetClass::register(config)
             .await
             .with_context(|| format!("register class {}", cc.name))?;
         let model_mount = if let Some(root) = &cc.model_mount {
-            let (mount, session) = xlb_mount::ModelMount::start(root, class.clone(), concurrency).await?;
+            let (mount, session) = xlb_mount::ModelMount::start(root, class.clone(), chunk_window).await?;
             model_sessions.push(session);
             Some(mount)
         } else {
@@ -140,14 +136,14 @@ pub async fn run(config_path: &str, socket_flag: Option<&str>) -> Result<()> {
             let entry = state.classes.iter().find(|entry| entry.name == name)
                 .context("image mirror class is not registered")?;
             services.push(ServiceTask::new("OCI mirror", crate::image_mirror::serve(
-                entry.class.clone(), concurrency, cancel.clone(),
+                entry.class.clone(), chunk_window, cancel.clone(),
             )));
         }
         if let Some(config) = cfg.node.snapshotter {
             let entry = state.classes.iter().find(|entry| entry.name == config.class)
                 .context("snapshotter class is not registered")?;
             services.push(ServiceTask::new("containerd snapshotter", xlb_mount::serve_snapshots(
-                config, entry.class.clone(), concurrency, cancel.clone().cancelled_owned(),
+                config, entry.class.clone(), chunk_window, cancel.clone().cancelled_owned(),
             )));
         }
         if !model_sessions.is_empty() {
