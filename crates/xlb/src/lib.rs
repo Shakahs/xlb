@@ -14,6 +14,7 @@ pub mod peer;
 mod request_limits;
 mod source;
 mod transfer_policy;
+pub mod trace_context;
 
 #[cfg(test)]
 #[path = "swarm_tests.rs"]

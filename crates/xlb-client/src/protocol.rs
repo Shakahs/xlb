@@ -24,6 +24,9 @@ pub enum Command {
         class: String,
         /// BLAKE3 hash, 64 hex characters.
         hash: String,
+        /// W3C parent of this fetch, independent of the socket lifetime.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        traceparent: Option<String>,
     },
     /// Replace the peer set.
     SetPeers {
@@ -246,7 +249,8 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&Command::Fetch {
                 class: "models".into(),
-                hash: "ab".into()
+                hash: "ab".into(),
+                traceparent: None,
             })
             .unwrap(),
             r#"{"cmd":"fetch","class":"models","hash":"ab"}"#

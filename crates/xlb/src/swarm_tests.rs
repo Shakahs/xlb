@@ -87,6 +87,13 @@ async fn s3_metrics_report_active_requests_and_transferred_bytes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "run as the separate peer_telemetry_test Bazel action"]
 async fn peer_metrics_report_connections_and_transferred_bytes() {
+    use opentelemetry::trace::TracerProvider as _;
+    use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+    use tracing_subscriber::layer::SubscriberExt;
+    let spans = InMemorySpanExporter::default();
+    let traces = SdkTracerProvider::builder().with_simple_exporter(spans.clone()).build();
+    let subscriber = tracing_subscriber::registry().with(tracing_opentelemetry::layer().with_tracer(traces.tracer("xlb")));
+    tracing::subscriber::set_global_default(subscriber).unwrap();
     let (provider, capture) = metric_provider();
     let directory = tempfile::tempdir().unwrap();
     let holder = peer_node(&directory.path().join("holder"), "aws/region", PeerReach::Local, None).await;
@@ -106,6 +113,15 @@ async fn peer_metrics_report_connections_and_transferred_bytes() {
         assert!(capture.has("xlb.transfer.bytes", &[("source", "peer"), ("direction", direction)], body.len() as f64));
     }
     tokio::try_join!(reader.shutdown(), holder.shutdown()).unwrap();
+    traces.force_flush().unwrap();
+    let exported = spans.get_finished_spans().unwrap();
+    let span = |name: &str| exported.iter().find(|span| span.name == name).unwrap_or_else(|| panic!("missing {name}"));
+    let fetch = span("xlb.chunk.fetch");
+    let attempt = span("xlb.peer.attempt");
+    let upload = span("xlb.peer.upload");
+    assert_eq!(attempt.parent_span_id, fetch.span_context.span_id());
+    assert_eq!(upload.parent_span_id, attempt.span_context.span_id());
+    assert_eq!(upload.span_context.trace_id(), fetch.span_context.trace_id());
 }
 
 async fn wait_for_records(receiver: &AssetClass, hash: BlakeHash, expected: &[NodeId]) {

@@ -205,11 +205,23 @@ impl Client {
         &mut self,
         class: &str,
         hash: &str,
+        on_progress: impl FnMut(FetchProgress),
+    ) -> Result<FetchResult, ClientError> {
+        self.fetch_with_trace(class, hash, None, on_progress).await
+    }
+
+    /// Prepare a model as part of a caller's distributed trace.
+    pub async fn fetch_with_trace(
+        &mut self,
+        class: &str,
+        hash: &str,
+        traceparent: Option<String>,
         mut on_progress: impl FnMut(FetchProgress),
     ) -> Result<FetchResult, ClientError> {
         self.send(&Command::Fetch {
             class: class.to_string(),
             hash: hash.to_string(),
+            traceparent,
         })
         .await?;
         loop {
@@ -266,7 +278,8 @@ mod tests {
                 command,
                 Command::Fetch {
                     class: "models".into(),
-                    hash: "ab".into()
+                    hash: "ab".into(),
+                    traceparent: None,
                 }
             );
             for bytes_so_far in [4, 8] {

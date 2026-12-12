@@ -5,7 +5,6 @@ load("//tools/testing:container_tests.bzl", "S3_TRANSFER_TEST_PROPERTIES")
 # The swarm tests' S3 origin is s3s serving its s3s-fs backend (tests/origin_server).
 TEST_DEPS = [
     "@imgcloud_crates//:hyper-util",
-    "@imgcloud_crates//:opentelemetry_sdk",
     "@imgcloud_crates//:s3s",
     "@imgcloud_crates//:s3s-fs",
     "@imgcloud_crates//:tempfile",
@@ -32,6 +31,7 @@ rust_library(
         "@imgcloud_crates//:libc",
         "@imgcloud_crates//:noq-proto-1.5.0",
         "@imgcloud_crates//:opentelemetry",
+        "@imgcloud_crates//:opentelemetry_sdk",
         "@imgcloud_crates//:p2panda-core",
         "@imgcloud_crates//:p2panda-net",
         "@imgcloud_crates//:p2panda-store",
@@ -45,6 +45,7 @@ rust_library(
         "@imgcloud_crates//:tokio-util",
         "@imgcloud_crates//:tower",
         "@imgcloud_crates//:tracing",
+        "@imgcloud_crates//:tracing-opentelemetry",
     ],
 )
 

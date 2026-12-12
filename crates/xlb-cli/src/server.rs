@@ -7,6 +7,7 @@ use std::{
 };
 
 use anyhow::Result;
+use tracing::Instrument;
 use tokio::{
     net::{unix::WriteHalf, UnixListener, UnixStream},
     sync::{broadcast, watch},
@@ -184,8 +185,13 @@ async fn handle_conn(state: NodeState, mut stream: UnixStream, owner_only: bool)
                 break;
             }
 
-            Command::Fetch { class, hash } => {
-                let resp = do_fetch(&state, &class, &hash, &mut writer).await?;
+            // [impl -> dsn~render-trace-continuity~1]
+            Command::Fetch { class, hash, traceparent } => {
+                let span = tracing::info_span!("xlb.model.fetch", %class, %hash, success = tracing::field::Empty);
+                xlb::trace_context::continue_trace(&span, traceparent.as_deref());
+                let result = do_fetch(&state, &class, &hash, &mut writer).instrument(span.clone()).await;
+                span.record("success", matches!(result, Ok(Response::FetchResult(_))));
+                let resp = result?;
                 write_frame(&mut writer, &resp).await?;
             }
 

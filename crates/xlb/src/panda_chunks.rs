@@ -21,7 +21,10 @@ use crate::{
     peer::{await_direct_path, close_when_relayed, connection_verdict, PathVerdict},
 };
 
-pub(crate) const CHUNK_PROTOCOL: &[u8] = b"xlb/cas-chunk/1";
+// Version 2 carries the digest and, when traced, a W3C version 00
+// traceparent. Each bidirectional stream serves exactly one chunk.
+pub(crate) const CHUNK_PROTOCOL: &[u8] = b"xlb/cas-chunk/2";
+const TRACEPARENT_BYTES: usize = 55;
 const PEER_SETUP_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const PEER_READ_IDLE: Duration = Duration::from_secs(5);
 
@@ -86,15 +89,17 @@ impl ProtocolHandler for ChunkProvider {
         .for_each_concurrent(self.concurrency, |(connection, (mut send, receive))| async move {
             if (self.admitted)(peer) && connection_verdict(&connection) == PathVerdict::Direct {
                 let span = tracing::info_span!("xlb.peer.upload", %peer, hash = tracing::field::Empty, error = tracing::field::Empty);
+                let request = read_request(receive, &span).await;
                 async {
-                    match self.serve(&mut send, receive).await {
-                        Ok(()) => {}
-                        Err(error) => {
-                            let _ = send.reset(VarInt::from_u32(1));
-                            tracing::Span::current().record("error", error.as_str());
-                            record_upload_failure("transfer_error");
-                            tracing::warn!(%peer, %error, "XLB peer upload failed");
-                        }
+                    let result = match request {
+                        Ok(digest) => self.serve(&mut send, digest).await,
+                        Err(error) => Err(error),
+                    };
+                    if let Err(error) = result {
+                        let _ = send.reset(VarInt::from_u32(1));
+                        tracing::Span::current().record("error", error.as_str());
+                        record_upload_failure("transfer_error");
+                        tracing::warn!(%peer, %error, "XLB peer upload failed");
                     }
                 }.instrument(span).await;
             } else {
@@ -106,18 +111,23 @@ impl ProtocolHandler for ChunkProvider {
     }
 }
 
+// [impl -> dsn~render-trace-continuity~1]
+async fn read_request(mut receive: RecvStream, span: &tracing::Span) -> Result<BlakeHash, String> {
+    let bytes = tokio::time::timeout(PEER_SETUP_TIMEOUT, receive.read_to_end(32 + TRACEPARENT_BYTES))
+        .await.map_err(|_| "peer request timed out".to_owned())?.map_err(|error| error.to_string())?;
+    let (digest, parent) = bytes.split_first_chunk::<32>().ok_or("truncated CAS request")?;
+    match parent.len() {
+        0 => {}
+        TRACEPARENT_BYTES => crate::trace_context::continue_trace(span, std::str::from_utf8(parent).ok()),
+        _ => return Err("invalid CAS request length".into()),
+    }
+    Ok(BlakeHash::from_bytes(*digest))
+}
+
 impl ChunkProvider {
-    async fn serve(&self, send: &mut SendStream, mut receive: RecvStream) -> Result<(), String> {
-        let digest = tokio::time::timeout(PEER_SETUP_TIMEOUT, async {
-            let mut digest = [0; 32];
-            receive.read_exact(&mut digest).await.map_err(|error| error.to_string())?;
-            if receive.read_chunk(1).await.map_err(|error| error.to_string())?.is_some() {
-                return Err("CAS request has trailing bytes".to_owned());
-            }
-            Ok(digest)
-        }).await.map_err(|_| "peer request timed out".to_owned())??;
-        tracing::Span::current().record("hash", tracing::field::display(BlakeHash::from_bytes(digest)));
-        if let Some(chunk) = self.cache.get(BlakeHash::from_bytes(digest)).await.map_err(|error| error.to_string())? {
+    async fn serve(&self, send: &mut SendStream, digest: BlakeHash) -> Result<(), String> {
+        tracing::Span::current().record("hash", tracing::field::display(digest));
+        if let Some(chunk) = self.cache.get(digest).await.map_err(|error| error.to_string())? {
             let bytes = chunk.body().len() as u64;
             send.write_chunk(chunk.body().clone()).await.map_err(|error| error.to_string())?;
             record_peer_bytes(bytes as usize, "upload");
@@ -197,7 +207,12 @@ async fn request_chunk(connection: &Connection, digest: BlakeHash) -> Result<Rec
         return Err("no direct path".into());
     }
     let (mut send, receive) = connection.open_bi().await.map_err(|error| error.to_string())?;
-    send.write_all(digest.as_bytes()).await.map_err(|error| error.to_string())?;
+    let mut request = BytesMut::with_capacity(32 + TRACEPARENT_BYTES);
+    request.extend_from_slice(digest.as_bytes());
+    if let Some(parent) = crate::trace_context::current_traceparent() {
+        request.extend_from_slice(parent.as_bytes());
+    }
+    send.write_chunk(request.freeze()).await.map_err(|error| error.to_string())?;
     send.finish().map_err(|error| error.to_string())?;
     Ok(receive)
 }
