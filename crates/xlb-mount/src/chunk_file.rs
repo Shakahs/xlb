@@ -65,6 +65,13 @@ impl ChunkFile {
         }
         let first = offset / CAS_CHUNK_BYTES;
         let last = (end - 1) / CAS_CHUNK_BYTES;
+        // Most FUSE reads fit within a chunk. Reply from its verified buffer
+        // without allocating a collection of read futures and slices.
+        if first == last {
+            let (body, _) = self.read_chunk_serving(first, TransferPriority::Demand, Some(end - offset)).await?;
+            let start = (offset % CAS_CHUNK_BYTES) as usize;
+            return Ok(body.slice(start..start + (end - offset) as usize));
+        }
         let reads = (first..=last).map(|ordinal| async move {
             let start = ordinal * CAS_CHUNK_BYTES;
             let served = end.min(start + CAS_CHUNK_BYTES) - offset.max(start);
@@ -72,11 +79,7 @@ impl ChunkFile {
             let range = offset.saturating_sub(start) as usize..(end - start).min(body.len() as u64) as usize;
             Ok::<_, anyhow::Error>(body.slice(range))
         });
-        let mut blocks = try_join_all(reads).await?;
-        // A read within one chunk replies from the cached chunk's buffer.
-        if blocks.len() == 1 {
-            return Ok(blocks.pop().expect("one block"));
-        }
+        let blocks = try_join_all(reads).await?;
         let mut bytes = Vec::with_capacity((end - offset) as usize);
         for block in blocks {
             bytes.extend_from_slice(&block);

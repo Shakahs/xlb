@@ -164,15 +164,18 @@ struct Fetched {
 }
 
 impl Fetched {
-    fn cached(content: Bytes) -> Self {
-        Self {
-            size: content.len() as u64,
-            content,
+    fn cached(chunk: VerifiedChunk, hash: BlakeHash, size: u64) -> Result<Self> {
+        if chunk.body().len() as u64 != size {
+            return Err(Error::Store(format!("CAS chunk {hash} has an unexpected length")));
+        }
+        Ok(Self {
+            size,
+            content: chunk.into_body(),
             tier: FetchTier::Cache,
             peer_bytes: 0,
             origin_bytes: 0,
             peers: BTreeMap::new(),
-        }
+        })
     }
 }
 
@@ -328,9 +331,13 @@ impl AssetClass {
     }
 
     async fn cached_chunk(&self, hash: BlakeHash, size: u64) -> Result<Option<Fetched>> {
+        // Recheck after joining the flight in case another transfer finished.
+        // Foyer spawns a load task on every nonresident get, even on misses.
+        if !self.0.cache.may_hold(hash) {
+            return Ok(None);
+        }
         match self.0.cache.get(hash).await {
-            Ok(Some(chunk)) if chunk.body().len() as u64 == size => Ok(Some(Fetched::cached(chunk.body().clone()))),
-            Ok(Some(_)) => Err(Error::Store(format!("CAS chunk {hash} has an unexpected length"))),
+            Ok(Some(chunk)) => Fetched::cached(chunk, hash, size).map(Some),
             Ok(None) => Ok(None),
             Err(error) => {
                 tracing::warn!(%hash, %error, "refetch unreadable XLB chunk");
@@ -467,7 +474,7 @@ impl AssetClass {
                     }
                 }
                 ChunkAction::Store => {
-                    self.0.cache.insert_verified(verified.as_ref().expect("verified chunk").clone());
+                    self.0.cache.insert_verified(verified.as_ref().expect("verified chunk").clone()).await;
                     ChunkEvent::Stored
                 }
                 ChunkAction::Announce => {
@@ -477,7 +484,7 @@ impl AssetClass {
                     ChunkEvent::Announced
                 }
                 ChunkAction::Return => return hit.or_else(|| verified.map(|chunk| Fetched {
-                        content: chunk.body().clone(),
+                        content: chunk.into_body(),
                         size,
                         tier,
                         peer_bytes: if tier == FetchTier::Peer { size } else { 0 },
@@ -491,10 +498,8 @@ impl AssetClass {
     /// Fetch a chunk. The flag is set when the outcome is a transfer's, which
     /// the transfer has already recorded.
     async fn fetch(&self, hash: BlakeHash, size: u64, priority: TransferPriority) -> (Result<Fetched>, bool) {
-        match self.cached_chunk(hash, size).await {
-            Ok(Some(hit)) => return (Ok(hit), false),
-            Ok(None) => {}
-            Err(error) => return (Err(error), false),
+        if let Some(chunk) = self.0.cache.resident_chunk(hash) {
+            return (Fetched::cached(chunk, hash, size), false);
         }
         loop {
             let (in_flight_size, mut flight) = match self.join_flight(hash, size, priority) {

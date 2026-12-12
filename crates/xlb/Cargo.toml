@@ -29,6 +29,7 @@ foyer = { version = "=0.22.6", features = ["serde"] }
 futures = "0.3"
 iroh = { version = "=1.5.0", default-features = false, features = ["tls-aws-lc-rs"] }
 libc = "0.2"
+mixtrics = { version = "=0.2.6", features = ["opentelemetry_0_32"] }
 noq-proto = { version = "=1.5.0", default-features = false }
 p2panda-core = "=0.8.1"
 p2panda-net = { version = "=0.8.1", default-features = false, features = ["address_book", "iroh_endpoint", "gossip", "discovery", "sync", "supervisor"] }

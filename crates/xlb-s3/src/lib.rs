@@ -8,7 +8,7 @@
 
 mod request_observer;
 
-use std::{num::NonZeroU64, sync::Arc, time::Duration};
+use std::{num::NonZeroU64, sync::{Arc, OnceLock}, time::Duration};
 
 use aws_s3_transfer::{
     config::{ConcurrencyMode, MemoryConfig, PartSize},
@@ -170,7 +170,8 @@ pub struct CasBucket(Arc<BucketClients>);
 
 struct BucketClients {
     transfers: aws_s3_transfer::Client,
-    metadata: aws_sdk_s3::Client,
+    metadata_config: aws_sdk_s3::config::Config,
+    metadata: OnceLock<aws_sdk_s3::Client>,
     bucket: String,
     memory: TransferMemory,
 }
@@ -204,7 +205,8 @@ impl CasBucket {
             .map_err(|error| S3Error::Config(DisplayErrorContext(&error).to_string()))?;
         Ok(Self(Arc::new(BucketClients {
             transfers: aws_s3_transfer::Client::new(config),
-            metadata: aws_sdk_s3::Client::from_conf(s3.build()),
+            metadata_config: s3.build(),
+            metadata: OnceLock::new(),
             bucket: location.bucket.clone(),
             memory: memory.clone(),
         })))
@@ -224,7 +226,8 @@ impl CasBucket {
             .map_err(|error| S3Error::transfer(key, &error))?;
         handle.scheduling().set_priority(priority);
         let mut promotion = promotion.filter(|_| priority != DEMAND_PRIORITY);
-        let mut body = Vec::with_capacity(length);
+        // Queued requests need no CAS allocation until the first data arrives.
+        let mut body = Vec::new();
         loop {
             let next = match promotion {
                 // Body::next takes nothing until it returns a chunk, so the
@@ -242,6 +245,9 @@ impl CasBucket {
             };
             match next {
                 Some(Ok(chunk)) => {
+                    if body.is_empty() {
+                        body.reserve_exact(length);
+                    }
                     for segment in chunk.data.into_segments() {
                         if body.len() + segment.len() > length {
                             return Err(S3Error::Length { key: key.to_owned(), expected: length as u64, actual: (body.len() + segment.len()) as u64 });
@@ -282,7 +288,8 @@ impl CasBucket {
 
     /// The stored object's length, or `None` when no object exists.
     pub async fn object_length(&self, key: &str) -> Result<Option<u64>, S3Error> {
-        match self.0.metadata.head_object().bucket(&self.0.bucket).key(key).send().await {
+        let metadata = self.0.metadata.get_or_init(|| aws_sdk_s3::Client::from_conf(self.0.metadata_config.clone()));
+        match metadata.head_object().bucket(&self.0.bucket).key(key).send().await {
             Ok(head) => Ok(Some(head.content_length().and_then(|length| u64::try_from(length).ok()).unwrap_or(0))),
             Err(error) if error.as_service_error().is_some_and(|service| service.is_not_found()) => Ok(None),
             Err(error) => Err(S3Error::Metadata { key: key.to_owned(), detail: DisplayErrorContext(&error).to_string() }),

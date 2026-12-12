@@ -738,7 +738,7 @@ async fn benchmark_chunk_sources(holder_count: usize) {
 async fn origin_fetches_stay_within_the_cas_memory_budget() {
     use crate::cas_cache::resident_memory;
 
-    const MEMORY: usize = 256 << 20;
+    const MEMORY: usize = 512 << 20;
     const BUDGET_OVERHEAD: u64 = 64 << 20;
     const CHUNKS: usize = 128;
     const ROUNDS: usize = 4;
@@ -760,12 +760,17 @@ async fn origin_fetches_stay_within_the_cas_memory_budget() {
     let s3 = OriginServer::start_many(chunks).await;
     let mut config = AssetClassConfig::new("chunks", directory.path().join("node"));
     config.cas_memory_bytes = MEMORY;
+    // Four framed chunks per block, plus space for the index and reclaim.
+    config.cache_budget_bytes = 1536 << 20;
+    let (provider, capture) = metric_provider();
     config.origin = Some(s3.config());
     let transfer_memory = crate::TransferMemory::automatic().unwrap();
     config.transfer_memory = Some(transfer_memory.clone());
     let node = AssetClass::register(config).await.unwrap();
     let baseline = resident_memory::anonymous_bytes();
     for round in 1..=ROUNDS {
+        let started = Instant::now();
+        let gets = s3.gets();
         let mut fetches = tokio::task::JoinSet::new();
         for &(hash, size) in &sizes {
             let node = node.clone();
@@ -775,12 +780,22 @@ async fn origin_fetches_stay_within_the_cas_memory_budget() {
             fetch.unwrap().unwrap();
         }
         node.0.cache.wait_for_storage().await;
+        provider.force_flush().unwrap();
         println!(
-            "round {round}: resident growth {} MiB, Foyer memory {} MiB, transfer pool {} MiB",
+            "round {round}: {:?}, {} S3 GETs, resident growth {} MiB, Foyer memory {} MiB, transfer pool {} MiB",
+            started.elapsed(), s3.gets() - gets,
             resident_memory::anonymous_bytes().saturating_sub(baseline) >> 20,
             node.0.cache.occupancy().1 >> 20,
             transfer_memory.committed_bytes() >> 20,
         );
+        assert_eq!(s3.gets(), CHUNKS, "round {round} must reuse all chunks after the cold pass");
+        for op in ["channel_overflow", "buffer_overflow"] {
+            assert!(!capture.has("foyer_storage_inner_op_total", &[("op", op)], 1.0), "round {round}: {op}");
+        }
+        if round > 1 {
+            assert!(capture.has("foyer_storage_op_total", &[("op", "hit")], (CHUNKS - MEMORY / IMAGE_CHUNK_BYTES) as f64),
+                "the working set beyond RAM must come from disk");
+        }
     }
     let usage = node.0.cache.occupancy().1;
     let pooled = transfer_memory.committed_bytes();

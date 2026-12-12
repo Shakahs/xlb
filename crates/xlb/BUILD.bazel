@@ -29,6 +29,7 @@ rust_library(
         "@imgcloud_crates//:futures",
         "@imgcloud_crates//:iroh",
         "@imgcloud_crates//:libc",
+        "@imgcloud_crates//:mixtrics",
         "@imgcloud_crates//:noq-proto-1.5.0",
         "@imgcloud_crates//:opentelemetry",
         "@imgcloud_crates//:opentelemetry_sdk",
@@ -105,6 +106,8 @@ rust_test(
     args = ["--ignored", "--exact", "swarm_tests::peer_metrics_report_connections_and_transferred_bytes"],
     compile_data = ["tests/origin_server/mod.rs"],
     edition = "2021",
+    # The peer cache uses the same io_uring engine as the daemon.
+    exec_properties = {"test.workload-isolation-type": "firecracker", "test.network-enable-ipv6": "true"},
     proc_macro_deps = TEST_MACROS,
     deps = TEST_DEPS,
 )
@@ -112,7 +115,7 @@ rust_test(
 # Each CAS memory budget test reads its own process's resident memory, so it
 # runs alone in its action. The io_uring test needs a real guest kernel. The
 # origin test's microVM disk holds the s3s-fs origin's 1 GiB working set and
-# Foyer's default 1 GiB device beside the test binary.
+# Foyer's 1.5 GiB device beside the test binary.
 rust_test(
     name = "origin_cas_memory_budget_test",
     crate = ":xlb",
@@ -136,7 +139,13 @@ rust_test(
     args = ["--ignored", "--exact", "--nocapture", "cas_cache::tests::uring_cache_stays_within_its_memory_budget_under_chunk_churn"],
     compile_data = ["tests/origin_server/mod.rs"],
     edition = "2021",
-    exec_properties = {"test.workload-isolation-type": "firecracker", "test.EstimatedMemory": "8GB", "test.EstimatedCPU": "8"},
+    exec_properties = {
+        "test.workload-isolation-type": "firecracker",
+        "test.EstimatedMemory": "8GB",
+        "test.EstimatedCPU": "8",
+        # The test fills a 1 GiB device alongside the binary and VM files.
+        "test.EstimatedFreeDiskBytes": "2GB",
+    },
     size = "large",
     tags = ["cpu:8"],
     proc_macro_deps = TEST_MACROS,

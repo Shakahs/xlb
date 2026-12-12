@@ -8,22 +8,28 @@ use std::{
     mem::MaybeUninit,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering}},
 };
 
 use bytes::Bytes;
 use dashmap::DashSet;
 use foyer::{
-    BlockEngineConfig, DeviceBuilder, FsDeviceBuilder, HybridCache, HybridCacheBuilder,
-    HybridCachePolicy, IoEngineConfig, RecoverMode,
+    BlockEngineConfig, DeviceBuilder, Event, EventListener, FsDeviceBuilder, HybridCache, HybridCacheBuilder,
+    HybridCachePolicy, RecoverMode, UringIoEngineConfig,
 };
+use mixtrics::registry::opentelemetry_0_32::OpenTelemetryMetricsRegistry;
 use serde::{Deserialize, Serialize};
+use tokio::sync::{RwLock, Semaphore};
 use xlb_core::{BlakeHash, chunks::CAS_CHUNK_BYTES};
 
 use crate::{Error, Result};
 
 const MIB: usize = 1024 * 1024;
-const CACHE_BLOCK_BYTES: usize = 32 * MIB;
+// Foyer page-aligns each framed entry and reserves a page for the blob index.
+const FOYER_PAGE: usize = 4096;
+const FRAMED_CHUNK: usize = CAS_CHUNK_BYTES as usize + FOYER_PAGE;
+const CACHE_BLOCK_BYTES: usize = 4 * FRAMED_CHUNK + FOYER_PAGE;
+const WRITER_BYTES: usize = 32 * MIB;
 const MEMORY_SHARDS: usize = 8;
 const DEVICE_PATH: &str = ".foyer/whole-chunks";
 
@@ -81,6 +87,10 @@ impl VerifiedChunk {
         &self.body
     }
 
+    pub(crate) fn into_body(self) -> Bytes {
+        self.body
+    }
+
     pub(crate) async fn verify(hash: BlakeHash, length: u64, body: Bytes) -> Result<Self> {
         if length == 0 || length > CAS_CHUNK_BYTES || length != body.len() as u64 {
             return Err(Error::Store(format!("CAS chunk {hash} has an unexpected length")));
@@ -110,9 +120,26 @@ impl CasValue {
     }
 }
 
+#[derive(Default)]
+struct CacheEvictions(AtomicU64);
+
+impl EventListener for CacheEvictions {
+    type Key = CasKey;
+    type Value = CasValue;
+
+    fn on_leave(&self, event: Event, _: &CasKey, _: &CasValue) {
+        if event == Event::Evict {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Foyer owns payload retention. Candidate digests are used for announcements.
 pub struct CasCache {
     cache: HybridCache<CasKey, CasValue, BuildHasherDefault<CasHasher>>,
+    evictions: Arc<CacheEvictions>,
+    writers: Vec<RwLock<Semaphore>>,
+    spill_batch: usize,
     candidates: DashSet<[u8; 32]>,
     dirty: AtomicBool,
 }
@@ -151,34 +178,31 @@ impl CasCache {
     }
 
     pub async fn open(root: &Path, memory: usize, disk: usize) -> Result<Self> {
-        #[cfg(not(test))]
-        let io = Box::new(foyer::UringIoEngineConfig::new());
-        #[cfg(test)]
-        let io = Box::new(foyer::PsyncIoEngineConfig::new());
-        Self::open_with_io(root, memory, disk, io).await
-    }
-
-    async fn open_with_io(
-        root: &Path,
-        memory: usize,
-        disk: usize,
-        io: Box<dyn IoEngineConfig>,
-    ) -> Result<Self> {
-        let queue_budget = memory / 8;
-        let resident = memory.saturating_sub(2 * CACHE_BLOCK_BYTES + queue_budget);
-        if resident / MEMORY_SHARDS < CAS_CHUNK_BYTES as usize {
-            return Err(Error::Config("Foyer memory budget must fit one complete CAS chunk per shard".into()));
-        }
-        if disk / CACHE_BLOCK_BYTES < 3 {
+        let blocks = disk / CACHE_BLOCK_BYTES;
+        if blocks < 3 {
             return Err(Error::Config("Foyer disk budget must fit its write and reclaim blocks".into()));
         }
+        // Two rotating buffers and one queue share per writer. Keep at
+        // least one full resident chunk per shard and a block for reclaim.
+        let flushers = [4, 2, 1].into_iter().find(|&count| {
+            blocks > 2 * count
+                && memory >= 3 * count * WRITER_BYTES + MEMORY_SHARDS * CAS_CHUNK_BYTES as usize
+        }).ok_or_else(|| Error::Config("Foyer memory budget must fit its buffers and one chunk per shard".into()))?;
+        let pool = flushers * WRITER_BYTES;
+        let resident = memory - 3 * pool;
         let path = cache_directory(root)?;
         let builder = FsDeviceBuilder::new(&path).with_capacity(disk);
         #[cfg(target_os = "linux")]
         let builder = builder.with_direct(true);
         let device = builder.build()
             .map_err(|error| Error::Store(format!("open Foyer device at {}: {error}", root.display())))?;
+        // Each full payload also needs framing and page padding. The queue
+        // and the active write buffer must both accommodate a whole batch.
+        let spill_batch = WRITER_BYTES / FRAMED_CHUNK;
+        let evictions = Arc::new(CacheEvictions::default());
         let cache = HybridCacheBuilder::new()
+            .with_event_listener(evictions.clone())
+            .with_metrics_registry(Box::new(OpenTelemetryMetricsRegistry::new(opentelemetry::global::meter("xlb.foyer"))))
             .with_policy(HybridCachePolicy::WriteOnEviction)
             .with_flush_on_close(true)
             .memory(resident)
@@ -186,18 +210,22 @@ impl CasCache {
             .with_hash_builder(BuildHasherDefault::<CasHasher>::default())
             .with_weighter(|_, value: &CasValue| value.weight())
             .storage()
-            .with_io_engine_config(io)
+            .with_io_engine_config(Box::new(UringIoEngineConfig::new()) as Box<dyn foyer::IoEngineConfig>)
             .with_engine_config(
                 BlockEngineConfig::new(device)
                     .with_block_size(CACHE_BLOCK_BYTES)
-                    .with_buffer_pool_size(CACHE_BLOCK_BYTES)
-                    .with_submit_queue_size_threshold(queue_budget),
+                    .with_flushers(flushers)
+                    .with_buffer_pool_size(pool)
+                    .with_submit_queue_size_threshold(pool),
             )
             .with_recover_mode(RecoverMode::Quiet)
             .build().await
             .map_err(|error| Error::Store(format!("recover Foyer cache at {}: {error}", root.display())))?;
         let cache = Self {
             cache,
+            evictions,
+            writers: (0..flushers).map(|_| RwLock::new(Semaphore::new(spill_batch))).collect(),
+            spill_batch,
             candidates: DashSet::new(),
             dirty: AtomicBool::new(false),
         };
@@ -237,9 +265,51 @@ impl CasCache {
         }
     }
 
+    pub(crate) fn resident_chunk(&self, hash: BlakeHash) -> Option<VerifiedChunk> {
+        let entry = self.cache.memory().get(&CasKey::Chunk(*hash.as_bytes()))?;
+        match entry.value() {
+            CasValue::Chunk(chunk) => Some(chunk.clone()),
+            CasValue::RootManifest(_) => None,
+        }
+    }
+
+    fn writer_index(&self, key: &CasKey) -> usize {
+        // Foyer routes both memory shards and flushers by hash modulo
+        // count. Each shard's victims therefore share the incoming writer.
+        self.cache.memory().hash(key) as usize % self.writers.len()
+    }
+
+    // Both disk promotions and insertions can evict resident data. Only
+    // wait when the next admission cannot fit in this writer's buffer.
+    async fn admit<T>(&self, key: &CasKey, operation: impl std::future::Future<Output = T>) -> T {
+        let writer = &self.writers[self.writer_index(key)];
+        loop {
+            {
+                let slots = writer.read().await;
+                if let Ok(slot) = slots.try_acquire() {
+                    let before = self.evictions.0.load(Ordering::Relaxed);
+                    let result = operation.await;
+                    if self.evictions.0.load(Ordering::Relaxed) != before {
+                        slot.forget();
+                    }
+                    return result;
+                };
+            }
+            let slots = writer.write().await;
+            if slots.available_permits() == 0 {
+                self.cache.storage().wait().await;
+                slots.add_permits(self.spill_batch);
+            }
+        }
+    }
+
     pub async fn get(&self, hash: BlakeHash) -> Result<Option<VerifiedChunk>> {
+        if let Some(chunk) = self.resident_chunk(hash) {
+            return Ok(Some(chunk));
+        }
         let digest = *hash.as_bytes();
-        let entry = self.cache.get(&CasKey::Chunk(digest)).await
+        let key = CasKey::Chunk(digest);
+        let entry = self.admit(&key, async { self.cache.get(&key).await }).await
             .map_err(|error| Error::Store(format!("read Foyer chunk {hash}: {error}")))?;
         let Some(entry) = entry else {
             if self.candidates.remove(&digest).is_some() {
@@ -256,13 +326,16 @@ impl CasCache {
 
     pub async fn insert(&self, hash: BlakeHash, length: u64, body: Bytes) -> Result<VerifiedChunk> {
         let chunk = VerifiedChunk::verify(hash, length, body).await?;
-        self.insert_verified(chunk.clone());
+        self.insert_verified(chunk.clone()).await;
         Ok(chunk)
     }
 
-    pub(crate) fn insert_verified(&self, chunk: VerifiedChunk) {
+    pub(crate) async fn insert_verified(&self, chunk: VerifiedChunk) {
         let digest = chunk.digest;
-        self.cache.insert(CasKey::Chunk(digest), CasValue::Chunk(chunk));
+        let key = CasKey::Chunk(digest);
+        self.admit(&key, async {
+            self.cache.insert(key, CasValue::Chunk(chunk));
+        }).await;
         self.remember(digest);
     }
 
@@ -312,6 +385,11 @@ impl CasCache {
             bytes.extend_from_slice(&*digest);
         }
         let bytes = Bytes::from(bytes);
+        let slots = self.writers[self.writer_index(&CasKey::RootManifest)].write().await;
+        if slots.available_permits() < self.spill_batch {
+            self.cache.storage().wait().await;
+            slots.add_permits(self.spill_batch - slots.available_permits());
+        }
         self.cache.storage_writer(CasKey::RootManifest).force()
             .insert(CasValue::RootManifest(bytes.clone()));
         self.cache.storage().wait().await;
@@ -327,7 +405,22 @@ impl CasCache {
     }
 
     pub async fn close(&self) -> Result<()> {
-        self.cache.flush_if(|key, _| matches!(key, CasKey::Chunk(_))).await;
+        // A single flush_if of all residents can overflow the same queue.
+        // Visit each candidate once and let Foyer admit its resident piece.
+        self.cache.storage().wait().await;
+        let mut pending = vec![0; self.writers.len()];
+        for hash in self.complete_hashes() {
+            let key = CasKey::Chunk(*hash.as_bytes());
+            if let Some(entry) = self.cache.memory().remove(&key) {
+                let writer = self.writer_index(&key);
+                if pending[writer] == self.spill_batch {
+                    self.cache.storage().wait().await;
+                    pending.fill(0);
+                }
+                self.cache.storage().enqueue(entry.piece(), false);
+                pending[writer] += 1;
+            }
+        }
         self.cache.storage().wait().await;
         self.dirty.store(true, Ordering::Release);
         let checkpoint = self.checkpoint().await;
@@ -363,10 +456,6 @@ pub(crate) mod resident_memory {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
-    use foyer::PsyncIoEngineConfig;
-
     use super::*;
 
     /// Fixed process growth outside the CAS budget: runtime, io_uring rings,
@@ -386,37 +475,46 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
     #[ignore = "run as the separate uring_cas_memory_budget_test Bazel action"]
     async fn uring_cache_stays_within_its_memory_budget_under_chunk_churn() {
-        const MEMORY: usize = 256 * MIB;
+        let _ = tracing_subscriber::fmt().with_max_level(tracing::Level::WARN).try_init();
+        const MEMORY: usize = 512 * MIB;
         const DISK: usize = 1024 * MIB;
         const CHUNKS: usize = 128;
         const ROUNDS: usize = 4;
         const CONCURRENCY: usize = 100;
         crate::allocator::map_chunk_buffers().unwrap();
         let directory = tempfile::tempdir().unwrap();
-        let cache = Arc::new(CasCache::open_with_io(
-            directory.path(), MEMORY, DISK, Box::new(foyer::UringIoEngineConfig::new()),
-        ).await.unwrap());
+        let cache = Arc::new(CasCache::open(directory.path(), MEMORY, DISK).await.unwrap());
         let hashes: Arc<Vec<BlakeHash>> = Arc::new((0..CHUNKS).map(|ordinal| BlakeHash::hash(&churn_chunk(ordinal))).collect());
         let baseline = resident_memory::anonymous_bytes();
         let slots = Arc::new(tokio::sync::Semaphore::new(CONCURRENCY));
         for round in 1..=ROUNDS {
+            let statistics = cache.cache.storage().statistics();
+            let written = statistics.disk_write_bytes();
+            let started = std::time::Instant::now();
             let mut transfers = tokio::task::JoinSet::new();
             for ordinal in 0..CHUNKS {
                 let (cache, hashes, slots) = (cache.clone(), hashes.clone(), slots.clone());
                 transfers.spawn(async move {
                     let _slot = slots.acquire_owned().await.unwrap();
                     let hash = hashes[ordinal];
-                    if cache.get(hash).await.unwrap().is_none() {
+                    let hit = cache.get(hash).await.unwrap().is_some();
+                    if !hit {
                         cache.insert(hash, CAS_CHUNK_BYTES, churn_chunk(ordinal)).await.unwrap();
                     }
+                    hit
                 });
             }
+            let mut hits = 0;
             while let Some(transfer) = transfers.join_next().await {
-                transfer.unwrap();
+                hits += usize::from(transfer.unwrap());
             }
+            let admitted = started.elapsed();
             cache.wait_for_storage().await;
+            let elapsed = started.elapsed();
+            let write_mib = (statistics.disk_write_bytes() - written) as f64 / MIB as f64;
             println!(
-                "round {round}: resident growth {} MiB, Foyer memory {} MiB",
+                "round {round}: admitted {admitted:?}, drained {elapsed:?}, {write_mib:.1} MiB written at {:.1} MiB/s, {hits}/{CHUNKS} cache hits, resident growth {} MiB, Foyer memory {} MiB",
+                write_mib / elapsed.as_secs_f64(),
                 resident_memory::anonymous_bytes().saturating_sub(baseline) >> 20,
                 cache.occupancy().1 >> 20,
             );
@@ -436,9 +534,7 @@ mod tests {
     #[tokio::test]
     async fn root_restores_only_complete_verified_chunks() {
         let dir = tempfile::tempdir().unwrap();
-        let open = || CasCache::open_with_io(
-            dir.path(), 160 * MIB, 128 * MIB, Box::new(PsyncIoEngineConfig::new()),
-        );
+        let open = || CasCache::open(dir.path(), 160 * MIB, 128 * MIB);
         let cache = open().await.unwrap();
         let full = Bytes::from(vec![13; CAS_CHUNK_BYTES as usize]);
         let hash = BlakeHash::hash(&full);
@@ -538,7 +634,7 @@ mod tests {
             drop(cache);
             let partition_bytes = fs::read_dir(&device).unwrap()
                 .map(|entry| entry.unwrap().metadata().unwrap().len()).sum::<u64>();
-            assert_eq!(partition_bytes, disk as u64);
+            assert_eq!(partition_bytes, (disk / CACHE_BLOCK_BYTES * CACHE_BLOCK_BYTES) as u64);
 
             let reopened = CasCache::open(directory.path(), memory, disk).await.unwrap();
             let recovered = reopened.complete_hashes();
