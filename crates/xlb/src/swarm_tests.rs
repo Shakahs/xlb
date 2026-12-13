@@ -115,13 +115,8 @@ async fn peer_metrics_report_connections_and_transferred_bytes() {
     tokio::try_join!(reader.shutdown(), holder.shutdown()).unwrap();
     traces.force_flush().unwrap();
     let exported = spans.get_finished_spans().unwrap();
-    let span = |name: &str| exported.iter().find(|span| span.name == name).unwrap_or_else(|| panic!("missing {name}"));
-    let fetch = span("xlb.chunk.fetch");
-    let attempt = span("xlb.peer.attempt");
-    let upload = span("xlb.peer.upload");
-    assert_eq!(attempt.parent_span_id, fetch.span_context.span_id());
-    assert_eq!(upload.parent_span_id, attempt.span_context.span_id());
-    assert_eq!(upload.span_context.trace_id(), fetch.span_context.trace_id());
+    assert!(exported.iter().all(|span| !matches!(span.name.as_ref(), "xlb.chunk.fetch" | "xlb.peer.attempt" | "xlb.peer.upload")),
+        "peer chunk transfers do not emit individual spans");
 }
 
 async fn wait_for_records(receiver: &AssetClass, hash: BlakeHash, expected: &[NodeId]) {

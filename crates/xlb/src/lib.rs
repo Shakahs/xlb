@@ -550,19 +550,12 @@ impl Asset {
 
     /// Read the chunk for a caller that serves `served` of its bytes. A cache
     /// hit records the bytes served; a transfer records itself once.
-    #[tracing::instrument(name = "xlb.chunk.fetch", skip_all, fields(class = self.class.0.name, hash = %self.hash, ?priority, source = tracing::field::Empty, peer = tracing::field::Empty, bytes = tracing::field::Empty, success = tracing::field::Empty, error = tracing::field::Empty))]
     pub async fn read_chunk_serving(&self, priority: TransferPriority, served: u64) -> (Result<Bytes>, FetchReport) {
         let started = Instant::now();
         let (outcome, recorded) = self.class.fetch(self.hash, self.size, priority).await;
         let served = outcome.as_ref().map_or(0, |chunk| served.min(chunk.size));
         let report = self.class.fetch_report(self.hash, &outcome, served, started);
-        let span = tracing::Span::current();
-        span.record("source", report.tier_label());
-        span.record("peer", report.peer_id.as_deref().unwrap_or(""));
-        span.record("bytes", report.bytes_served);
-        span.record("success", outcome.is_ok());
         if let Err(error) = &outcome {
-            span.record("error", tracing::field::display(error));
             tracing::warn!(class = self.class.0.name, hash = %self.hash, cause = %error, kind = error.failure_kind(), "XLB chunk fetch failed");
         }
         if !recorded {

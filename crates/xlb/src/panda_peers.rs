@@ -474,7 +474,6 @@ impl PandaPeers {
         local
     }
 
-    #[tracing::instrument(name = "xlb.peer.attempt", skip_all, fields(peer = %node, hash = %hash, bytes = size, error = tracing::field::Empty))]
     pub(crate) async fn fetch(&self, node: NodeId, hash: BlakeHash, size: usize) -> Result<Option<VerifiedChunk>> {
         let _slot = self.limits.peer().await;
         let endpoint = {
@@ -500,7 +499,6 @@ impl PandaPeers {
                 else { "transport_or_storage" };
             FAILED.get_or_init(|| global::meter("imgcloud.xlb").u64_counter("xlb.peer.attempt.failures").build())
                 .add(1, &[KeyValue::new("failure.kind", cause)]);
-            tracing::Span::current().record("error", tracing::field::display(error));
             tracing::warn!(%node, %hash, %error, "XLB peer chunk attempt failed");
             if self.failed.insert(node, Instant::now()) {
                 tracing::warn!(%node, %error, consecutive_failures = PEER_FAILURES, exclusion_seconds = PEER_EXCLUSION.as_secs(), "XLB peer temporarily excluded");
