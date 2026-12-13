@@ -11,9 +11,9 @@ description = "xlb's transfers to and from its S3 CAS bucket through the AWS Tra
 # enclosing repository. These requirements mirror what that universe provides.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 aws-s3-transfer = { version = "=1.0.0", features = ["sdk-v1"] }
-aws-sdk-s3 = { version = "=1.163.0", default-features = false, features = ["rt-tokio", "rustls"] }
-aws-smithy-runtime-api = { version = "=1.22.1", features = ["client"] }
-aws-smithy-types = { version = "=1.9.5", features = ["http-body-1-x"] }
+aws-sdk-s3 = { version = "=1.165.0", default-features = false, features = ["rt-tokio", "rustls"] }
+aws-smithy-runtime-api = { version = "=1.23.0", features = ["client"] }
+aws-smithy-types = { version = "=1.10.0", features = ["http-body-1-x"] }
 bytes = "1"
 serde = { version = "1", features = ["derive"] }
 http-body = "1"

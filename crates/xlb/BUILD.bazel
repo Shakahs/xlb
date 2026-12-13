@@ -31,8 +31,8 @@ rust_library(
         "@imgcloud_crates//:libc",
         "@imgcloud_crates//:mixtrics",
         "@imgcloud_crates//:noq-proto-1.5.0",
-        "@imgcloud_crates//:opentelemetry",
-        "@imgcloud_crates//:opentelemetry_sdk",
+        "@imgcloud_crates//:opentelemetry-0.32.0",
+        "@imgcloud_crates//:opentelemetry_sdk-0.32.0",
         "@imgcloud_crates//:p2panda-core",
         "@imgcloud_crates//:p2panda-net",
         "@imgcloud_crates//:p2panda-store",
@@ -46,7 +46,7 @@ rust_library(
         "@imgcloud_crates//:tokio-util",
         "@imgcloud_crates//:tower",
         "@imgcloud_crates//:tracing",
-        "@imgcloud_crates//:tracing-opentelemetry",
+        "@imgcloud_crates//:tracing-opentelemetry-0.33.0",
     ],
 )
 
@@ -62,6 +62,23 @@ rust_test(
     proc_macro_deps = TEST_MACROS,
     deps = TEST_DEPS,
 )
+
+[
+    rust_test(
+        name = name,
+        crate = ":xlb",
+        args = ["--ignored", "--exact", test],
+        compile_data = ["tests/origin_server/mod.rs"],
+        edition = "2021",
+        exec_properties = S3_TRANSFER_TEST_PROPERTIES | {"test.network-enable-ipv6": "true"},
+        proc_macro_deps = TEST_MACROS,
+        deps = TEST_DEPS,
+    )
+    for name, test in [
+        ("progressing_peer_test", "swarm_tests::a_progressing_peer_can_finish_after_the_idle_interval"),
+        ("stalled_peer_test", "swarm_tests::a_stalled_peer_times_out_before_s3_fetches_the_chunk"),
+    ]
+]
 
 rust_test(
     name = "chunk_concurrency_benchmark",

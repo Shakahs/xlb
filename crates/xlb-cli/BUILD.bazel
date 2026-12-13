@@ -14,9 +14,9 @@ XLB_DEPS = [
         "@imgcloud_crates//:bytes",
         "@imgcloud_crates//:futures",
         "@imgcloud_crates//:libc",
-        "@imgcloud_crates//:opentelemetry",
-        "@imgcloud_crates//:opentelemetry-otlp",
-        "@imgcloud_crates//:opentelemetry_sdk",
+        "@imgcloud_crates//:opentelemetry-0.32.0",
+        "@imgcloud_crates//:opentelemetry-otlp-0.32.0",
+        "@imgcloud_crates//:opentelemetry_sdk-0.32.0",
         "@imgcloud_crates//:rand",
         "@imgcloud_crates//:ractor",
         "@imgcloud_crates//:rust-fsm",
@@ -27,7 +27,7 @@ XLB_DEPS = [
         "@imgcloud_crates//:tower",
         "@imgcloud_crates//:tracing",
         "@imgcloud_crates//:tracing-appender",
-        "@imgcloud_crates//:tracing-opentelemetry",
+        "@imgcloud_crates//:tracing-opentelemetry-0.33.0",
         "@imgcloud_crates//:tracing-subscriber",
 ]
 

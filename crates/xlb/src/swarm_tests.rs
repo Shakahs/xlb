@@ -450,12 +450,14 @@ async fn verify_paced_peer_fetch(stall_after_prefix: bool) {
 
 // [itest -> dsn~xlb-chunk-discovery~1,dsn~xlb-supervised-lifecycle~1]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "run as the separate stalled_peer_test Bazel action"]
 async fn a_stalled_peer_times_out_before_s3_fetches_the_chunk() {
     verify_paced_peer_fetch(true).await;
 }
 
 // [itest -> dsn~xlb-chunk-discovery~1]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "run as the separate progressing_peer_test Bazel action"]
 async fn a_progressing_peer_can_finish_after_the_idle_interval() {
     verify_paced_peer_fetch(false).await;
 }
