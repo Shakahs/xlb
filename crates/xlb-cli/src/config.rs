@@ -101,10 +101,10 @@ pub struct ClassConfig {
     /// Disk budget for the class when the budget is set explicitly.
     #[serde(default = "default_cache_budget")]
     pub cache_budget_bytes: u64,
-    /// Resident CAS bytes for mounted and mirrored chunks.
+    /// Total Foyer memory budget, including the resident tier and writer memory.
     #[serde(default)]
     pub cas_memory_bytes: Option<usize>,
-    /// Derive the Talos CAS budget from the mounted scratch device and RAM.
+    /// Size disk storage from Talos scratch and use the Talos resident tier budget.
     #[serde(default)]
     pub talos_scratch_cache: bool,
     /// Whether the class runs a peer endpoint.

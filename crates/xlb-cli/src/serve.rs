@@ -60,7 +60,7 @@ pub async fn run(config_path: &str, socket_flag: Option<&str>) -> Result<()> {
             let (memory, disk) = xlb::cas_cache::CasCache::talos_budgets(&cc.cache_dir())?;
             config.cas_memory_bytes = memory;
             config.cache_budget_bytes = disk;
-            tracing::info!(class = %cc.name, memory, disk, "size XLB CAS from Talos scratch and RAM");
+            tracing::info!(class = %cc.name, memory, disk, "configure XLB CAS budgets on Talos");
         } else if let Some(memory) = cc.cas_memory_bytes {
             config.cas_memory_bytes = memory;
         }

@@ -30,8 +30,16 @@ const FOYER_PAGE: usize = 4096;
 const FRAMED_CHUNK: usize = CAS_CHUNK_BYTES as usize + FOYER_PAGE;
 const CACHE_BLOCK_BYTES: usize = 4 * FRAMED_CHUNK + FOYER_PAGE;
 const WRITER_BYTES: usize = 32 * MIB;
+// Each writer has two rotating buffers and one share of the submission queue.
+const WRITER_MEMORY: usize = 3 * WRITER_BYTES;
+const TALOS_RESIDENT_BYTES: usize = 1024 * MIB;
 const MEMORY_SHARDS: usize = 8;
 const DEVICE_PATH: &str = ".foyer/whole-chunks";
+
+fn disk_writer_counts(disk: u64) -> impl Iterator<Item = usize> {
+    let blocks = disk / CACHE_BLOCK_BYTES as u64;
+    [4, 2, 1].into_iter().filter(move |&count| blocks > 2 * count as u64)
+}
 
 fn cache_directory(root: &Path) -> io::Result<PathBuf> {
     let path = root.join(DEVICE_PATH);
@@ -146,7 +154,7 @@ pub struct CasCache {
 
 // [impl -> dsn~xlb-foyer-cas~1]
 impl CasCache {
-    /// Size the cache from the scratch filesystem and installed RAM.
+    /// Size disk storage from scratch and reserve writer memory above the Talos resident tier.
     pub fn talos_budgets(cache_dir: &Path) -> Result<(usize, u64)> {
         let device_path = cache_directory(cache_dir)?;
         let path = CString::new(cache_dir.as_os_str().as_bytes()).map_err(io::Error::other)?;
@@ -165,31 +173,22 @@ impl CasCache {
         let capacity = volume.f_blocks * volume.f_frsize;
         let available = volume.f_bavail * volume.f_frsize + already_allocated;
         let disk = (capacity - capacity.div_ceil(4)).min(available);
-        // sysconf returns -1 when a value is unavailable.
-        let (pages, page_bytes) = unsafe {
-            (libc::sysconf(libc::_SC_PHYS_PAGES), libc::sysconf(libc::_SC_PAGESIZE))
-        };
-        if pages <= 0 || page_bytes <= 0 {
-            return Err(Error::Config("cannot determine total RAM for the Talos CAS".into()));
-        }
-        let memory = (pages as usize).checked_mul(page_bytes as usize)
-            .ok_or_else(|| Error::Config("physical RAM exceeds the platform limit".into()))? / 2;
+        let writers = disk_writer_counts(disk).next()
+            .ok_or_else(|| Error::Config("Foyer disk budget must fit its write and reclaim blocks".into()))?;
+        let memory = TALOS_RESIDENT_BYTES + writers * WRITER_MEMORY;
         Ok((memory, disk))
     }
 
     pub async fn open(root: &Path, memory: usize, disk: usize) -> Result<Self> {
-        let blocks = disk / CACHE_BLOCK_BYTES;
-        if blocks < 3 {
+        let mut writers = disk_writer_counts(disk as u64).peekable();
+        if writers.peek().is_none() {
             return Err(Error::Config("Foyer disk budget must fit its write and reclaim blocks".into()));
         }
-        // Two rotating buffers and one queue share per writer. Keep at
-        // least one full resident chunk per shard and a block for reclaim.
-        let flushers = [4, 2, 1].into_iter().find(|&count| {
-            blocks > 2 * count
-                && memory >= 3 * count * WRITER_BYTES + MEMORY_SHARDS * CAS_CHUNK_BYTES as usize
-        }).ok_or_else(|| Error::Config("Foyer memory budget must fit its buffers and one chunk per shard".into()))?;
+        let flushers = writers
+            .find(|&count| memory >= count * WRITER_MEMORY + MEMORY_SHARDS * CAS_CHUNK_BYTES as usize)
+            .ok_or_else(|| Error::Config("Foyer memory budget must fit its buffers and one chunk per shard".into()))?;
         let pool = flushers * WRITER_BYTES;
-        let resident = memory - 3 * pool;
+        let resident = memory - flushers * WRITER_MEMORY;
         let path = cache_directory(root)?;
         let builder = FsDeviceBuilder::new(&path).with_capacity(disk);
         #[cfg(target_os = "linux")]
